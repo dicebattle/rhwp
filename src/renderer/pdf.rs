@@ -2511,7 +2511,11 @@ where
     use pdf_writer::{Finish, Pdf, Ref};
     use std::collections::HashMap;
 
-    let fontdb = create_fontdb(export_options);
+    let mut fontdb = create_fontdb(export_options);
+    if svg_pages.len() > 1 {
+        // One export owns a bounded cache shared by the SVG rendering passes.
+        fontdb.enable_file_data_cache(128 * 1024 * 1024);
+    }
     let options = usvg::Options {
         font_resolver: compatibility_pdf_font_resolver(&fontdb, &export_options.fallback_serif),
         fontdb: std::sync::Arc::new(fontdb),
@@ -3035,6 +3039,46 @@ pub(crate) fn check_complete_pdf(output: &[u8]) -> Result<(), String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_file_cache_reuses_first_read_within_budget() {
+        let font = include_bytes!("../../tests/fixtures/fonts/RHWPExactKerningSmoke.ttf");
+        let dir = std::env::temp_dir().join(format!(
+            "rhwp-font-file-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cached.ttf");
+        std::fs::write(&path, font).unwrap();
+
+        let load = |budget: usize| {
+            let mut fontdb = usvg::fontdb::Database::new();
+            fontdb.load_font_file(&path).unwrap();
+            fontdb.enable_file_data_cache(budget);
+            fontdb
+        };
+        let read = |fontdb: &usvg::fontdb::Database| {
+            let id = fontdb.faces().next().unwrap().id;
+            fontdb.with_face_data(id, |data, _| data.to_vec())
+        };
+        let cached = load(font.len());
+        let shared = cached.clone();
+        let over_budget = load(font.len() - 1);
+        let disabled = load(0);
+        for fontdb in [&cached, &over_budget, &disabled] {
+            assert_eq!(read(fontdb).as_deref(), Some(&font[..]));
+        }
+
+        // Later reads by the cached database and its clones keep the first bytes.
+        std::fs::write(&path, vec![0; font.len()]).unwrap();
+        let modified = vec![0; font.len()];
+        assert_eq!(read(&cached).as_deref(), Some(&font[..]));
+        assert_eq!(read(&shared).as_deref(), Some(&font[..]));
+        assert_eq!(read(&over_budget), Some(modified.clone()));
+        assert_eq!(read(&disabled), Some(modified));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// [#3824] ToUnicode 의 한컴 PUA 를 표준 코드포인트로 바꾸되 **길이를 보존**한다.
     ///
