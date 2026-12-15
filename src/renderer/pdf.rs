@@ -2520,10 +2520,84 @@ where
 const PARALLEL_PDF_MIN_PAGES: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_PDF_MAX_WORKERS: usize = 8;
-/// Larger SVGs, and SVGs with images, filters or embedded data, can expand far
-/// beyond their source size. They are converted alone after pending pages.
+/// Larger SVGs, and SVGs with filters or embedded data other than bounded
+/// PNG/JPEG images, can expand far beyond their source size. They are
+/// converted alone after pending pages.
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_PDF_MAX_SVG_BYTES: usize = 1024 * 1024;
+/// Estimated decoding space limit for one 8-bit PNG/JPEG image on a page
+/// converted in parallel.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_PDF_MAX_RASTER_BYTES: usize = 192 * 1024 * 1024;
+/// Pages with images in one parallel batch.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_PDF_MAX_RASTER_PAGES: usize = 2;
+
+/// Returns the largest decoded image size of a page that may be converted in
+/// parallel: `Some(0)` for a page without images, `None` for the serial path.
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_raster_page_bytes(svg: &str) -> Option<usize> {
+    use base64::Engine;
+    use image::{ImageDecoder, ImageFormat, ImageReader};
+    use std::io::Cursor;
+
+    if svg.len() > PARALLEL_PDF_MAX_SVG_BYTES || svg.contains("<filter") || svg.contains(":filter")
+    {
+        return None;
+    }
+    if !svg.contains("<image") && !svg.contains(":image") {
+        return (!svg.contains("data:")).then_some(0);
+    }
+
+    let document = roxmltree::Document::parse(svg).ok()?;
+    let mut largest_raster = 0;
+    for node in document
+        .descendants()
+        .filter(|node| node.has_tag_name("image"))
+    {
+        let mut hrefs = node.attributes().filter(|attribute| {
+            attribute.name() == "href"
+                && matches!(
+                    attribute.namespace(),
+                    None | Some("http://www.w3.org/1999/xlink")
+                )
+        });
+        let href = hrefs.next()?.value();
+        if hrefs.next().is_some() {
+            return None;
+        }
+        let (mime, encoded) = href.strip_prefix("data:image/")?.split_once(";base64,")?;
+        let format = match mime {
+            "jpeg" | "jpg" => ImageFormat::Jpeg,
+            "png" => ImageFormat::Png,
+            _ => return None,
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()?;
+        let decoder = ImageReader::with_format(Cursor::new(bytes), format)
+            .into_decoder()
+            .ok()?;
+        let color = decoder.color_type();
+        if color.bits_per_pixel() / u16::from(color.channel_count()) > 8 {
+            return None;
+        }
+
+        // A page decodes one image at a time. Estimate space for decoded
+        // pixels, color conversion and mask buffers using intrinsic dimensions.
+        let (width, height) = decoder.dimensions();
+        let raster = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(16)?;
+        if raster == 0 || raster > PARALLEL_PDF_MAX_RASTER_BYTES {
+            return None;
+        }
+        largest_raster = largest_raster.max(raster);
+    }
+
+    // An unsupported or unrecognised image must stay on the serial path.
+    (largest_raster > 0).then_some(largest_raster)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PageData {
@@ -2543,6 +2617,7 @@ pub(crate) struct SvgPdfPages<'a> {
     pages: Vec<PageData>,
     reports: Vec<SvgPdfPageReport>,
     pending: Vec<String>,
+    pending_raster_pages: usize,
     pool: Option<rayon::ThreadPool>,
 }
 
@@ -2562,6 +2637,7 @@ impl<'a> SvgPdfPages<'a> {
             pages: Vec::with_capacity(page_count),
             reports: Vec::with_capacity(page_count),
             pending: Vec::new(),
+            pending_raster_pages: 0,
             pool: None,
         }
     }
@@ -2585,20 +2661,24 @@ impl<'a> SvgPdfPages<'a> {
 
     /// Converts `svg` with the default svg2pdf backend, in parallel when possible.
     pub(crate) fn queue(&mut self, svg: String) -> Result<(), String> {
-        let eligible = svg.len() <= PARALLEL_PDF_MAX_SVG_BYTES
-            && !svg.contains("<image")
-            && !svg.contains("<filter")
-            && !svg.contains("data:");
-        if let Some(pool) = self.pool.as_ref().filter(|_| eligible) {
-            // At most two pages per worker wait for conversion.
-            self.pending.push(svg);
-            if self.pending.len() >= 2 * pool.current_num_threads() {
-                self.flush()?;
+        if let Some(workers) = self.pool.as_ref().map(|pool| pool.current_num_threads()) {
+            if let Some(raster_bytes) = parallel_raster_page_bytes(&svg) {
+                let raster = usize::from(raster_bytes != 0);
+                // A batch may use every worker for text but decodes images on
+                // at most two pages concurrently.
+                if self.pending_raster_pages + raster > PARALLEL_PDF_MAX_RASTER_PAGES {
+                    self.flush()?;
+                }
+                self.pending_raster_pages += raster;
+                // At most two pages per worker wait for conversion.
+                self.pending.push(svg);
+                if self.pending.len() >= 2 * workers {
+                    self.flush()?;
+                }
+                return Ok(());
             }
-            Ok(())
-        } else {
-            self.push(&svg, &mut svg2pdf_to_chunk)
         }
+        self.push(&svg, &mut svg2pdf_to_chunk)
     }
 
     pub(crate) fn push<F>(&mut self, svg: &str, to_chunk: &mut F) -> Result<(), String>
@@ -2630,6 +2710,7 @@ impl<'a> SvgPdfPages<'a> {
                 .collect()
         });
         self.pending.clear();
+        self.pending_raster_pages = 0;
         for page in results {
             self.append(page?);
         }
@@ -3234,6 +3315,131 @@ mod tests {
             panic!("the invalid page must fail the export");
         };
         assert!(err.contains("SVG 파싱 실패"), "{err}");
+    }
+
+    fn encoded_image(format: image::ImageFormat, width: u32, height: u32) -> Vec<u8> {
+        let pixels = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x * 60) as u8, (y * 60) as u8, 128])
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(pixels)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    fn image_page(images: &[(&str, &[u8])]) -> String {
+        use base64::Engine;
+
+        let images: String = images
+            .iter()
+            .map(|(mime, bytes)| {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                format!(
+                    "<image width='8' height='8' xlink:href='data:image/{mime};base64,{encoded}'/>"
+                )
+            })
+            .collect();
+        format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='40' height='40'>{images}</svg>")
+    }
+
+    #[test]
+    fn parallel_raster_page_estimate_keeps_unbounded_pages_serial() {
+        use base64::Engine;
+        use image::ImageFormat;
+
+        let png = encoded_image(ImageFormat::Png, 3, 2);
+        let jpeg = encoded_image(ImageFormat::Jpeg, 4, 4);
+        let text =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><text>a</text></svg>";
+        assert_eq!(parallel_raster_page_bytes(text), Some(0));
+        assert_eq!(
+            parallel_raster_page_bytes(&image_page(&[("png", &png)])),
+            Some(3 * 2 * 16)
+        );
+        assert_eq!(
+            parallel_raster_page_bytes(&image_page(&[("png", &png), ("jpeg", &jpeg)])),
+            Some(4 * 4 * 16)
+        );
+        let svg2_href = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><image href='data:image/jpg;base64,{}'/></svg>",
+            base64::engine::general_purpose::STANDARD.encode(&jpeg)
+        );
+        assert_eq!(parallel_raster_page_bytes(&svg2_href), Some(4 * 4 * 16));
+
+        // A JPEG whose header declares 4000x4000 would decode beyond the limit.
+        let mut large = jpeg.clone();
+        let sof = large.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+        large[sof + 5..sof + 9].copy_from_slice(&[0x0F, 0xA0, 0x0F, 0xA0]);
+        let gif = encoded_image(ImageFormat::Gif, 2, 2);
+        let mut png16 = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb16(image::ImageBuffer::new(2, 2))
+            .write_to(&mut png16, ImageFormat::Png)
+            .unwrap();
+        let png16 = png16.into_inner();
+        for serial in [
+            image_page(&[("jpeg", &large)]),
+            image_page(&[("png", &png), ("gif", &gif)]),
+            image_page(&[("png", &png16)]),
+            image_page(&[("png", &png)]).replace("<image ", "<image href='data:image/png;base64,AA' "),
+            image_page(&[("jpeg", &png)]),
+            image_page(&[("png", b"not an image")]),
+            image_page(&[("png", &png)]).replace(";base64,", ";base64,%"),
+            image_page(&[("png", &png)]).replace("data:image/png;base64,", "picture.png#"),
+            format!("{}<!--<filter-->", image_page(&[("png", &png)])),
+            image_page(&[("png", &png)]).replace("</svg>", "<svg:filter xmlns:svg='http://www.w3.org/2000/svg'/></svg>"),
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>@font-face{src:url(data:font/woff2;base64,AA)}</style></svg>".into(),
+            "<svg xmlns='http://www.w3.org/2000/svg'><image".into(),
+        ] {
+            assert_eq!(parallel_raster_page_bytes(&serial), None, "{serial:.120}");
+        }
+    }
+
+    #[test]
+    fn parallel_pdf_converts_at_most_two_raster_pages_per_batch() {
+        use image::ImageFormat;
+
+        let png = encoded_image(ImageFormat::Png, 3, 2);
+        let jpeg = encoded_image(ImageFormat::Jpeg, 4, 4);
+        let text = |i: usize| {
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='90'><text x='5' y='24'>Page {i}</text></svg>", 100 + i)
+        };
+        let svgs = vec![
+            text(0),
+            image_page(&[("png", &png)]),
+            image_page(&[("jpeg", &jpeg)]),
+            image_page(&[("png", &png), ("jpeg", &jpeg)]),
+            text(4),
+            image_page(&[("jpeg", &jpeg)]),
+            text(6),
+        ];
+        let options = PdfExportOptions::default();
+        let reference =
+            svgs_to_pdf_with_report_and_to_chunk(&svgs, &options, svg2pdf_to_chunk).unwrap();
+        let mut pages = two_worker_pages(svgs.len(), &options);
+        let links = vec![Vec::new(); svgs.len()];
+        for (index, svg) in svgs.into_iter().enumerate() {
+            pages.queue(svg).unwrap();
+            assert!(pages.pending_raster_pages <= PARALLEL_PDF_MAX_RASTER_PAGES);
+            if index == 3 {
+                // The third image page converts the first two before it waits.
+                assert_eq!(pages.reports.len(), 3);
+                assert_eq!(pages.pending.len(), 1);
+                assert_eq!(pages.pending_raster_pages, 1);
+            }
+        }
+        // Text pages fill the rest of a batch with two image pages, and a full
+        // batch resets the image page count.
+        assert_eq!(pages.reports.len(), 7);
+        assert!(pages.pending.is_empty());
+        assert_eq!(pages.pending_raster_pages, 0);
+        let parallel = pages.finish(&links, &[], &[]).unwrap();
+        assert_eq!(parallel.pages, reference.pages);
+        assert!(parallel.bytes == reference.bytes);
+        assert!(parallel
+            .bytes
+            .windows(b"/Subtype /Image".len())
+            .any(|window| window == b"/Subtype /Image"));
     }
 
     /// [#3824] ToUnicode 의 한컴 PUA 를 표준 코드포인트로 바꾸되 **길이를 보존**한다.
