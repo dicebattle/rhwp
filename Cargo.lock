@@ -2253,6 +2253,7 @@ dependencies = [
  "proptest",
  "quick-xml 0.42.0",
  "rand_core",
+ "rayon",
  "read-fonts 0.47.0",
  "resvg 0.47.0",
  "rhwp-codec-resource",

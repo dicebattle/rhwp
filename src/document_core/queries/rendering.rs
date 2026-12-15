@@ -2197,7 +2197,7 @@ impl DocumentCore {
         self.require_portable_metrics()?;
         // Each page is converted as soon as its SVG exists. Trees that this export
         // created are released after use; trees cached before the export remain.
-        let mut pages = crate::renderer::pdf::SvgPdfPages::new(page_nums.len(), options);
+        let mut pages = crate::renderer::pdf::SvgPdfPages::with_workers(page_nums.len(), options);
         let mut page_links = Vec::with_capacity(page_nums.len());
         let mut destinations = Vec::with_capacity(page_nums.len());
         for &page_num in page_nums {
@@ -2218,9 +2218,7 @@ impl DocumentCore {
             destinations.push(self.bookmarks_in_layer_tree(&tree)?);
             page_links.push(self.pdf_links_in_layer_tree(&tree)?);
             drop(tree);
-            pages
-                .push(&svg, &mut crate::renderer::pdf::svg2pdf_to_chunk)
-                .map_err(HwpError::RenderError)?;
+            pages.queue(svg).map_err(HwpError::RenderError)?;
         }
         let outline = self.pdf_outline_for_pages(page_nums);
         pages
