@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "rhwp-svg2pdf"
-version = "0.13.0-rhwp.1"
+version = "0.13.0-rhwp.2"
 dependencies = [
  "fontdb",
  "image",

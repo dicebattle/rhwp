@@ -23,3 +23,9 @@
   기본 SVG→PDF 경로의 합성 굵게가 텍스트 검색·추출을 중복시키지 않게 하는 패치다.
   제품 경로 회귀는 `tests/cases/issue_6936_pdf_synthetic_bold.rs`, 한컴 및 음성 대조군 증적은
   `samples/issue6936/README.md`와 `mydocs/pr/assets/issue_6936/README.md`에 있다.
+
+- `0.13.0-rhwp.2`: `src/render/image.rs`에 선택적 내보내기 단위 래스터 이미지 캐시
+  (`RasterImageCache`, `to_chunk_with_image_cache`)를 추가했다. 형식과 원본 바이트 전체를 키로
+  쓰고, 검증한 크기·색 형식과 JPEG 외 이미지의 압축 샘플·알파 마스크만 재사용한다. 쪽마다
+  이미지 객체를 새로 쓰고 객체 번호를 같은 순서로 할당하므로 출력 바이트는 같다.
+  기존 `to_chunk`의 동작은 바뀌지 않는다.
