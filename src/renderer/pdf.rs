@@ -2508,41 +2508,66 @@ where
     if svg_pages.is_empty() {
         return Err("페이지가 없습니다".to_string());
     }
-    use pdf_writer::{Finish, Pdf, Ref};
-    use std::collections::HashMap;
+    let mut pages = SvgPdfPages::new(svg_pages.len(), export_options);
+    for svg in svg_pages {
+        pages.push(svg, &mut to_chunk)?;
+    }
+    pages.finish(links, destinations, outline)
+}
 
-    let fontdb = create_fontdb(export_options);
-    let options = usvg::Options {
-        font_resolver: compatibility_pdf_font_resolver(&fontdb, &export_options.fallback_serif),
-        fontdb: std::sync::Arc::new(fontdb),
-        image_href_resolver: pdf_image_href_resolver(),
-        ..Default::default()
-    };
+#[cfg(not(target_arch = "wasm32"))]
+struct PageData {
+    chunk: pdf_writer::Chunk,
+    svg_ref: pdf_writer::Ref,
+    width: f32,
+    height: f32,
+    source_index: usize,
+}
 
-    let mut alloc = Ref::new(1);
-    let catalog_ref = alloc.bump();
-    let page_tree_ref = alloc.bump();
+/// Converts SVG pages one at a time and keeps only their PDF chunks until the
+/// document is written, so callers need not hold every page SVG at once.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SvgPdfPages<'a> {
+    options: usvg::Options<'static>,
+    export_options: &'a PdfExportOptions,
+    pages: Vec<PageData>,
+    reports: Vec<SvgPdfPageReport>,
+}
 
-    // 각 페이지의 SVG를 파싱하여 chunk + page 정보 수집
-    struct PageData {
-        chunk: pdf_writer::Chunk,
-        svg_ref: Ref,
-        width: f32,
-        height: f32,
-        source_index: usize,
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> SvgPdfPages<'a> {
+    pub(crate) fn new(page_count: usize, export_options: &'a PdfExportOptions) -> Self {
+        let fontdb = create_fontdb(export_options);
+        let options = usvg::Options {
+            font_resolver: compatibility_pdf_font_resolver(&fontdb, &export_options.fallback_serif),
+            fontdb: std::sync::Arc::new(fontdb),
+            image_href_resolver: pdf_image_href_resolver(),
+            ..Default::default()
+        };
+        Self {
+            options,
+            export_options,
+            pages: Vec::with_capacity(page_count),
+            reports: Vec::with_capacity(page_count),
+        }
     }
 
-    let mut page_datas: Vec<PageData> = Vec::new();
-    let mut page_reports = Vec::with_capacity(svg_pages.len());
-
-    for (page_index, svg) in svg_pages.iter().enumerate() {
+    pub(crate) fn push<F>(&mut self, svg: &str, to_chunk: &mut F) -> Result<(), String>
+    where
+        F: FnMut(
+            &usvg::Tree,
+            bool,
+        ) -> Result<(pdf_writer::Chunk, pdf_writer::Ref), svg2pdf::ConversionError>,
+    {
+        let page_index = self.reports.len();
+        let export_options = self.export_options;
         let svg_with_fallback = apply_pdf_font_options(svg, export_options);
         let (svg_with_bold, bold_report) =
-            prepare_svg_with_synthetic_bold(&svg_with_fallback, &options)?;
+            prepare_svg_with_synthetic_bold(&svg_with_fallback, &self.options)?;
         if bold_report.unsupported_texts > 0 {
             eprintln!("경고: PDF {}페이지의 굵게 text {}개는 혼합 글꼴/복잡한 paint로 합성하지 못했습니다.", page_index + 1, bold_report.unsupported_texts);
         }
-        let (tree, italic_report) = parse_svg_with_synthetic_italic(&svg_with_bold, &options)
+        let (tree, italic_report) = parse_svg_with_synthetic_italic(&svg_with_bold, &self.options)
             .map_err(|e| format!("SVG 파싱 실패: {}", e))?;
         if italic_report.unsupported_texts > 0 {
             eprintln!(
@@ -2559,18 +2584,18 @@ where
             chunk,
             svg_ref,
             status,
-        }) = convert_page_chunk(&tree, export_options.embed_text, page_index, &mut to_chunk)?
+        }) = convert_page_chunk(&tree, export_options.embed_text, page_index, to_chunk)?
         else {
-            page_reports.push(SvgPdfPageReport {
+            self.reports.push(SvgPdfPageReport {
                 request_index: page_index,
                 output_index: None,
                 status: SvgPdfPageStatus::SkippedSubsetError,
             });
-            continue;
+            return Ok(());
         };
-        page_reports.push(SvgPdfPageReport {
+        self.reports.push(SvgPdfPageReport {
             request_index: page_index,
-            output_index: Some(page_datas.len()),
+            output_index: Some(self.pages.len()),
             status,
         });
 
@@ -2578,14 +2603,43 @@ where
         let w = tree.size().width() * dpi_ratio;
         let h = tree.size().height() * dpi_ratio;
 
-        page_datas.push(PageData {
+        self.pages.push(PageData {
             chunk,
             svg_ref,
             width: w,
             height: h,
             source_index: page_index,
         });
+        Ok(())
     }
+
+    pub(crate) fn finish(
+        self,
+        links: &[Vec<super::hyperlinks::PdfLink>],
+        destinations: &[Vec<super::hyperlinks::PdfNamedDestination>],
+        outline: &[PdfOutlineEntry],
+    ) -> Result<SvgPdfExport, String> {
+        if links.len() != self.reports.len() {
+            return Err("PDF 페이지와 링크 목록의 길이가 다릅니다".into());
+        }
+        write_pdf(self.pages, self.reports, links, destinations, outline)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_pdf(
+    mut page_datas: Vec<PageData>,
+    page_reports: Vec<SvgPdfPageReport>,
+    links: &[Vec<super::hyperlinks::PdfLink>],
+    destinations: &[Vec<super::hyperlinks::PdfNamedDestination>],
+    outline: &[PdfOutlineEntry],
+) -> Result<SvgPdfExport, String> {
+    use pdf_writer::{Finish, Pdf, Ref};
+    use std::collections::HashMap;
+
+    let mut alloc = Ref::new(1);
+    let catalog_ref = alloc.bump();
+    let page_tree_ref = alloc.bump();
 
     if page_datas.is_empty() {
         return Err("모든 페이지의 SVG→PDF 변환이 SubsetError 로 건너뛰어졌습니다".to_string());
@@ -2593,23 +2647,19 @@ where
 
     // 각 chunk를 재번호화하고 페이지 참조 수집
     let mut page_refs: Vec<Ref> = Vec::new();
-    let mut renumbered_chunks: Vec<pdf_writer::Chunk> = Vec::new();
-    let mut svg_refs_remapped: Vec<Ref> = Vec::new();
 
-    for pd in &page_datas {
+    for pd in &mut page_datas {
         let page_ref = alloc.bump();
         let content_ref = alloc.bump();
         page_refs.push(page_ref);
 
         // chunk 재번호화
         let mut map = HashMap::new();
-        let renumbered = pd
+        pd.chunk = pd
             .chunk
             .renumber(|old| *map.entry(old).or_insert_with(|| alloc.bump()));
 
-        let remapped_svg_ref = map.get(&pd.svg_ref).copied().unwrap_or(pd.svg_ref);
-        svg_refs_remapped.push(remapped_svg_ref);
-        renumbered_chunks.push(renumbered);
+        pd.svg_ref = map.get(&pd.svg_ref).copied().unwrap_or(pd.svg_ref);
     }
 
     let (page_destinations, destination_names) = super::hyperlinks::exported_destinations(
@@ -2662,7 +2712,7 @@ where
     for (i, pd) in page_datas.iter().enumerate() {
         let page_ref = page_refs[i];
         let content_ref = alloc.bump();
-        let svg_ref = svg_refs_remapped[i];
+        let svg_ref = pd.svg_ref;
 
         let page_links = super::hyperlinks::page_links(
             &links[pd.source_index],
@@ -2738,8 +2788,8 @@ where
     }
 
     // 모든 chunk를 PDF에 추가
-    for chunk in &renumbered_chunks {
-        pdf.extend(chunk);
+    for page in page_datas {
+        pdf.extend(&page.chunk);
     }
 
     // 문서 정보

@@ -1668,6 +1668,30 @@ impl DocumentCore {
         Ok(false)
     }
 
+    /// Extends the print-order prefixes with `page` while its tree is in hand.
+    /// A sequential export can then release the tree without the next page
+    /// rebuilding it to read the same state.
+    fn record_print_history(&self, page: u32, tree: &PageRenderTree) {
+        if self.print_solid_fill_prefix.get() == PrintSolidFillPrefix::NoFillBefore(page) {
+            let next =
+                if LayerBuilder::node_has_print_solid_fill(&tree.root, self.hangul2024_compat) {
+                    PrintSolidFillPrefix::FirstFillOn(page)
+                } else {
+                    PrintSolidFillPrefix::NoFillBefore(page + 1)
+                };
+            self.print_solid_fill_prefix.set(next);
+        }
+        let mut prefix = self.print_alpha_prefix.borrow_mut();
+        if prefix.is_empty() {
+            prefix.push(0);
+        }
+        if prefix.len() == page as usize + 1 {
+            let (count, _) = LayerBuilder::page_print_alpha_count(tree);
+            let order = prefix[page as usize].wrapping_add(count);
+            prefix.push(order);
+        }
+    }
+
     fn invalidate_print_solid_fill_from(&self, page: u32) {
         let next = match self.print_solid_fill_prefix.get() {
             PrintSolidFillPrefix::NoFillBefore(next) => next.min(page),
@@ -1683,6 +1707,18 @@ impl DocumentCore {
         page_num: u32,
         profile: RenderProfile,
         supplied_fonts: Option<&crate::paint::metafile_fonts::MetafileFonts>,
+    ) -> Result<Arc<PageLayerTree>, HwpError> {
+        self.build_layer_tree(page_num, profile, supplied_fonts, true)
+    }
+
+    /// `retain == false` builds a tree for a one-shot consumer without adding it
+    /// to the layer cache. An existing cached variant is still reused.
+    fn build_layer_tree(
+        &self,
+        page_num: u32,
+        profile: RenderProfile,
+        supplied_fonts: Option<&crate::paint::metafile_fonts::MetafileFonts>,
+        retain: bool,
     ) -> Result<Arc<PageLayerTree>, HwpError> {
         // Canvas 화면의 보충 폭은 인쇄 조판의 정본이 아니다. SVG·Native와
         // 마찬가지로 호출자가 전체 인쇄 쪽수 조회 전에 portable로 전환해야 한다.
@@ -1745,6 +1781,9 @@ impl DocumentCore {
             } else {
                 0
             };
+            if profile == RenderProfile::Print {
+                self.record_print_history(page_num, tree);
+            }
             let mut used_font_slots = Vec::new();
             let mut nodes = vec![&tree.root];
             while let Some(node) = nodes.pop() {
@@ -1949,7 +1988,7 @@ impl DocumentCore {
             ))
         })?;
         let layer_tree = Arc::new(layer_tree);
-        if supplied_fonts.is_none() {
+        if supplied_fonts.is_none() && retain {
             let mut cache = self.page_layer_tree_cache.borrow_mut();
             if cache.len() <= idx {
                 cache.resize_with(idx + 1, Vec::new);
@@ -2155,24 +2194,38 @@ impl DocumentCore {
             ));
         }
 
-        let mut svg_pages = Vec::with_capacity(page_nums.len());
+        self.require_portable_metrics()?;
+        // Each page is converted as soon as its SVG exists. Trees that this export
+        // created are released after use; trees cached before the export remain.
+        let mut pages = crate::renderer::pdf::SvgPdfPages::new(page_nums.len(), options);
         let mut page_links = Vec::with_capacity(page_nums.len());
         let mut destinations = Vec::with_capacity(page_nums.len());
         for &page_num in page_nums {
-            let tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
-            svg_pages.push(self.render_layer_tree_svg(&tree)?);
+            let index = page_num as usize;
+            let was_cached = self
+                .page_tree_cache
+                .borrow()
+                .get(index)
+                .is_some_and(Option::is_some);
+            let tree = self.build_layer_tree(page_num, profile, None, false);
+            if !was_cached {
+                if let Some(slot) = self.page_tree_cache.borrow_mut().get_mut(index) {
+                    *slot = None;
+                }
+            }
+            let tree = tree?;
+            let svg = self.render_layer_tree_svg(&tree)?;
             destinations.push(self.bookmarks_in_layer_tree(&tree)?);
             page_links.push(self.pdf_links_in_layer_tree(&tree)?);
+            drop(tree);
+            pages
+                .push(&svg, &mut crate::renderer::pdf::svg2pdf_to_chunk)
+                .map_err(HwpError::RenderError)?;
         }
         let outline = self.pdf_outline_for_pages(page_nums);
-        crate::renderer::pdf::svgs_to_pdf_with_document_navigation(
-            &svg_pages,
-            &page_links,
-            &destinations,
-            &outline,
-            options,
-        )
-        .map_err(HwpError::RenderError)
+        pages
+            .finish(&page_links, &destinations, &outline)
+            .map_err(HwpError::RenderError)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -10794,6 +10847,80 @@ mod tests {
         };
         assert!(core.render_normalization.overlay.table_text_reflowed(table));
         assert_eq!(core.render_normalization.text_reflowed_tables.len(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pdf_export_releases_its_trees_and_keeps_print_history() {
+        use crate::renderer::pdf::{svgs_to_pdf_with_document_navigation, PdfExportOptions};
+
+        let fixture = include_bytes!("../../../tests/fixtures/pr8032_print_alpha/narrow.hwpx");
+        let mut core = DocumentCore::from_bytes(fixture).unwrap();
+        let mut doc = core.document.clone();
+        let section = &mut doc.sections[0];
+        let mut picture = section.paragraphs[0].clone();
+        picture.column_type = ColumnBreakType::Page;
+        // An intervening page without a picture must not reset the alpha order.
+        section.paragraphs.push(Paragraph {
+            column_type: ColumnBreakType::Page,
+            ..Paragraph::new_empty()
+        });
+        section.paragraphs.push(picture);
+        core.set_document(doc);
+        core.paginate();
+        assert_eq!(core.page_count(), 3);
+        let profile = RenderProfile::Print;
+        let cached = core
+            .build_page_layer_tree_shared_with_profile(0, profile)
+            .unwrap();
+        let pages = [0, 1, 2];
+        let options = PdfExportOptions::default();
+        let exported = core
+            .render_pages_pdf_native_with_report(&pages, profile, &options)
+            .unwrap();
+        let released = |core: &DocumentCore| {
+            core.page_tree_cache
+                .borrow()
+                .iter()
+                .skip(1)
+                .all(Option::is_none)
+                && core
+                    .page_layer_tree_cache
+                    .borrow()
+                    .iter()
+                    .skip(1)
+                    .all(Vec::is_empty)
+        };
+        assert!(released(&core));
+        let reused = core
+            .build_page_layer_tree_shared_with_profile(0, profile)
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &reused));
+
+        // The export recorded the print history of the released pages.
+        assert_eq!(core.print_alpha_order_before(2).unwrap(), 1);
+        assert!(core.print_solid_fill_before(3).is_ok());
+        assert!(released(&core));
+
+        let svgs: Vec<_> = pages
+            .iter()
+            .map(|&page| {
+                let tree = core
+                    .build_page_layer_tree_with_profile(page, profile)
+                    .unwrap();
+                core.render_layer_tree_svg(&tree).unwrap()
+            })
+            .collect();
+        let reference = svgs_to_pdf_with_document_navigation(
+            &svgs,
+            &[vec![], vec![], vec![]],
+            &[],
+            &core.pdf_outline_for_pages(&pages),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(exported.pages, reference.pages);
+        assert_eq!(exported.bytes, reference.bytes);
     }
 
     #[test]
