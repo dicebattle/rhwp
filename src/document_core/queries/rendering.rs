@@ -2219,7 +2219,7 @@ impl DocumentCore {
             page_links.push(self.pdf_links_in_layer_tree(&tree)?);
             drop(tree);
             pages
-                .push(&svg, &mut crate::renderer::pdf::svg2pdf_to_chunk)
+                .push_document_page(&svg)
                 .map_err(HwpError::RenderError)?;
         }
         let outline = self.pdf_outline_for_pages(page_nums);

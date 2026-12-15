@@ -2532,6 +2532,7 @@ pub(crate) struct SvgPdfPages<'a> {
     export_options: &'a PdfExportOptions,
     pages: Vec<PageData>,
     reports: Vec<SvgPdfPageReport>,
+    image_cache: std::sync::Arc<svg2pdf::RasterImageCache>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2549,7 +2550,20 @@ impl<'a> SvgPdfPages<'a> {
             export_options,
             pages: Vec::with_capacity(page_count),
             reports: Vec::with_capacity(page_count),
+            image_cache: std::sync::Arc::new(svg2pdf::RasterImageCache::new(32 * 1024 * 1024)),
         }
+    }
+
+    /// Converts `svg` with the default svg2pdf backend. Pages of one export
+    /// share decoded and compressed raster images; each page still writes its
+    /// own image objects.
+    pub(crate) fn push_document_page(&mut self, svg: &str) -> Result<(), String> {
+        let cache = std::sync::Arc::clone(&self.image_cache);
+        self.push(svg, &mut |tree: &usvg::Tree, embed_text: bool| {
+            let mut conversion = svg2pdf::ConversionOptions::default();
+            conversion.embed_text = embed_text;
+            svg2pdf::to_chunk_with_image_cache(tree, conversion, std::sync::Arc::clone(&cache))
+        })
     }
 
     pub(crate) fn push<F>(&mut self, svg: &str, to_chunk: &mut F) -> Result<(), String>
@@ -3085,6 +3099,39 @@ pub(crate) fn check_complete_pdf(output: &[u8]) -> Result<(), String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_raster_images_preserve_pdf_bytes() {
+        use base64::Engine;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([32, 64, 128, 160]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='20'><image width='20' height='20' xlink:href='data:image/png;base64,{encoded}'/></svg>"
+        );
+        let options = PdfExportOptions::default();
+        let svgs = vec![svg.clone(), svg];
+        let reference =
+            svgs_to_pdf_with_report_and_to_chunk(&svgs, &options, svg2pdf_to_chunk).unwrap();
+        let mut cached = SvgPdfPages::new(svgs.len(), &options);
+        for page in &svgs {
+            cached.push_document_page(page).unwrap();
+        }
+        let actual = cached.finish(&[vec![], vec![]], &[], &[]).unwrap();
+        assert_eq!(actual.pages, reference.pages);
+        assert!(actual.bytes == reference.bytes);
+        assert!(actual
+            .bytes
+            .windows(15)
+            .any(|part| part == b"/Subtype /Image"));
+    }
 
     /// [#3824] ToUnicode 의 한컴 PUA 를 표준 코드포인트로 바꾸되 **길이를 보존**한다.
     ///
