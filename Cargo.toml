@@ -396,6 +396,7 @@ libc = "0.2"
 svg2pdf = { package = "rhwp-svg2pdf", path = "vendor/svg2pdf", version = "=0.13.0-rhwp.1" }
 usvg = "0.45"
 pdf-writer = "0.12"
+rayon = "1.12"
 read-fonts = "0.47"
 skera = "0.10"
 skia-safe = { version = "0.158.0", optional = true, default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "textlayout"] }
