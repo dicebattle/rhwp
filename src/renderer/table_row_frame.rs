@@ -251,7 +251,6 @@ pub(crate) fn normalized_empty_control_frame(
         0.0,
         source_origin,
         dpi,
-        hwpx_object_frame,
     )?;
     let change = body - declared;
     frame.anchor_y += flow_origin;
@@ -369,7 +368,8 @@ pub(crate) fn stored_inline_tail_table_fits_line(para: &Paragraph) -> bool {
             || cell.paragraphs.iter().any(|paragraph| {
                 let line = &paragraph.line_segs[0];
                 !paragraph.controls.is_empty()
-                    || line.column_start < 0
+                    // 음수 문단 여백으로 왼쪽에 나간 줄도 칸 안 여백을 벗어나지 않으면 칸 안이다.
+                    || i64::from(line.column_start) + i64::from(padding.left) < 0
                     || i64::from(line.column_start) + i64::from(line.segment_width) > inside_width
             })
             // 빈 공간도 자식의 선언 상자가 소유한다. 내용이 상자를 채울 필요는 없다.
@@ -461,6 +461,35 @@ pub(crate) fn declared_tail_row_height(
         return None;
     }
     let last_row = row_count - 1;
+
+    // A verified side-by-side picture band can grow an earlier row beyond
+    // its declared minimum. That physical growth belongs to the table, not
+    // to a reduction of the unrelated final row's blank space.
+    if table.cells.iter().any(|cell| {
+        let row = usize::from(cell.row);
+        row < last_row
+            && cell.row_span == 1
+            && cell.height > 0
+            && cell.height <= i32::MAX as u32
+            && row_heights[row] > hwpunit_to_px(cell.height as i32, dpi) + 0.5
+            && cell.paragraphs.iter().any(|paragraph| {
+                !paragraph.text.trim().is_empty()
+                    && !paragraph.text.contains(['\r', '\n'])
+                    && paragraph.line_segs.len() <= 1
+                    && crate::renderer::float_placement::parallel_text_cell_float_band_height(
+                        &paragraph.controls,
+                        dpi,
+                    )
+                    .is_some_and(|band| {
+                        band + hwpunit_to_px(
+                            cell.effective_vertical_padding_hu(&table.padding),
+                            dpi,
+                        ) > hwpunit_to_px(cell.height as i32, dpi) + 0.5
+                    })
+            })
+    }) {
+        return None;
+    }
 
     // 셀 저장 줄 사다리가 되감기면(다음 줄 vpos 가 앞 줄보다 작다) 한/글이 그 표를 쪽에서
     // 갈랐다는 저장 사실이다. 그 표의 선언 높이는 첫 조각 프레임일 뿐 표 전체가 아니고,

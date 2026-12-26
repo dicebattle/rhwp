@@ -99,6 +99,7 @@ fn try_compose_lines<S: crate::storage::Storage>(
                             space_metric: crate::renderer::composer::SpaceMetric::Stored,
                             regenerated_font_metrics: false,
                             literal_figure_space: false,
+                            unpaired_low_surrogate: false,
                             literal_soft_hyphen: false,
                         },
                     )?;
@@ -199,7 +200,32 @@ fn try_compose_lines<S: crate::storage::Storage>(
             // off-canvas·overflow-cell 래칫을 키우지 않는다.
             let keep_stored_boundary = post_text_clean.is_empty()
                 && line_idx + 1 < line_seg_count
-                && try_tac_inline_object_starts_at(para, text_end, storage)?
+                && (try_tac_inline_object_starts_at(para, text_end, storage)?
+                    // 현재 프레임이 개행 뒤 물리 줄을 이미 발행했다. TAC 표가 개행
+                    // 앞 줄에 들어 있어도 그 높이를 복제한 빈 줄을 추가하지 않는다.
+                    || (post_text.is_empty()
+                        && line_seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                        && para.line_segs[line_idx + 1].tag
+                            & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0)
+                    // [#8480] 반대로 표가 개행 앞의 저장 줄을 이미 소유할 때도
+                    // 다음 줄은 자체 LineSeg로 구성한다. 표 높이를 복제하면
+                    // 뒤쪽 빈 줄의 범위가 저장 줄 수를 넘어 전진이 사라진다.
+                    // 다음 저장 줄이 개행 하나로 끝나고 그 뒤가 인라인 개체여도 그 줄은
+                    // 자체 LineSeg를 갖는다. 여기서 빈 줄을 하나 더 만들면 조합 줄 수가
+                    // 저장 줄 수를 넘고, 다음 줄은 뒤 개체의 높이를 글줄 높이로 갖게 된다.
+                    || (post_text.is_empty()
+                        && line_seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                        && try_next_stored_row_ends_with_break_before_inline_object(
+                            para,
+                            line_idx + 1,
+                            text_end,
+                            storage,
+                        )?)
+                    || (post_text.is_empty()
+                        && (0..para.controls.len()).any(|ci| {
+                            stored_owned_tac_line(para, ci)
+                                .is_some_and(|(owner, _)| owner == line_idx)
+                        })))
                 // The first stored row also owns its terminating break.
                 // Requiring a previous row creates an extra empty row before
                 // the already stored next table row (#7165).
@@ -340,6 +366,40 @@ fn try_compose_lines<S: crate::storage::Storage>(
     Ok(lines)
 }
 
+/// 저장 줄 `line_idx`가 하나뿐인 강제 개행으로 끝나고, 그 다음 저장 줄이 인라인 개체로 시작하는가.
+/// `text_start`는 그 줄의 첫 문자 인덱스다. 개행 앞에 글자가 있어도 한/글의 줄 나눔은 같다.
+fn try_next_stored_row_ends_with_break_before_inline_object<S: crate::storage::Storage>(
+    para: &Paragraph,
+    line_idx: usize,
+    text_start: usize,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    let (Some(row), Some(object_row)) =
+        (para.line_segs.get(line_idx), para.line_segs.get(line_idx + 1))
+    else {
+        return Ok(false);
+    };
+    if (row.tag | object_row.tag) & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0 {
+        return Ok(false);
+    }
+    let (start, end) = utf16_range_to_text_range(
+        &para.char_offsets,
+        para.line_seg_text_start(line_idx),
+        para.line_seg_text_start(line_idx + 1),
+        para.text.chars().count(),
+    );
+    Ok(start == text_start
+        && end > start
+        && para
+            .text
+            .chars()
+            .skip(start)
+            .take(end - start)
+            .position(|ch| ch == '\n')
+            == Some(end - start - 1)
+        && try_tac_inline_object_starts_at(para, end, storage)?)
+}
+
 /// UTF-16 위치 범위를 텍스트 문자 인덱스 범위로 변환한다.
 pub(crate) fn utf16_range_to_text_range(
     char_offsets: &[u32],
@@ -397,6 +457,7 @@ fn try_split_by_char_shapes<S: crate::storage::Storage>(
             space_metric: crate::renderer::composer::SpaceMetric::Stored,
             regenerated_font_metrics: false,
             literal_figure_space: false,
+            unpaired_low_surrogate: false,
             literal_soft_hyphen: false,
         });
         return try_split_runs_by_lang(initial, storage);
@@ -470,6 +531,7 @@ fn try_split_by_char_shapes<S: crate::storage::Storage>(
             space_metric: crate::renderer::composer::SpaceMetric::Stored,
             regenerated_font_metrics: false,
             literal_figure_space: false,
+            unpaired_low_surrogate: false,
             literal_soft_hyphen: false,
         });
         return try_split_runs_by_lang(initial, storage);
@@ -514,6 +576,7 @@ fn try_split_by_char_shapes<S: crate::storage::Storage>(
                         space_metric: crate::renderer::composer::SpaceMetric::Stored,
                         regenerated_font_metrics: false,
                         literal_figure_space: false,
+                        unpaired_low_surrogate: false,
                         literal_soft_hyphen: false,
                     },
                 )?;
@@ -543,6 +606,7 @@ fn try_split_by_char_shapes<S: crate::storage::Storage>(
                     space_metric: crate::renderer::composer::SpaceMetric::Stored,
                     regenerated_font_metrics: false,
                     literal_figure_space: false,
+                    unpaired_low_surrogate: false,
                     literal_soft_hyphen: false,
                 },
             );
@@ -566,6 +630,7 @@ fn try_split_by_char_shapes<S: crate::storage::Storage>(
                 space_metric: crate::renderer::composer::SpaceMetric::Stored,
                 regenerated_font_metrics: false,
                 literal_figure_space: false,
+                unpaired_low_surrogate: false,
                 literal_soft_hyphen: false,
             },
         )?;
@@ -675,6 +740,7 @@ pub(crate) fn try_split_runs_by_lang<S: crate::storage::Storage>(
                             space_metric: run.space_metric,
                             regenerated_font_metrics: run.regenerated_font_metrics,
                             literal_figure_space: run.literal_figure_space,
+                            unpaired_low_surrogate: run.unpaired_low_surrogate,
                             literal_soft_hyphen: run.literal_soft_hyphen,
                         },
                     )?;
@@ -702,6 +768,7 @@ pub(crate) fn try_split_runs_by_lang<S: crate::storage::Storage>(
                     space_metric: run.space_metric,
                     regenerated_font_metrics: run.regenerated_font_metrics,
                     literal_figure_space: run.literal_figure_space,
+                    unpaired_low_surrogate: run.unpaired_low_surrogate,
                     literal_soft_hyphen: run.literal_soft_hyphen,
                 },
             )?;

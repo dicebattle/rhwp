@@ -33,8 +33,11 @@ pub struct SVGPlayer {
     elements: Vec<Node>,
     object_selected: SelectedGraphicsObject,
     current_clip_id: Option<String>,
-    clip_bounds: BTreeMap<String, clipping::DeviceClipBounds>,
+    clip_bounds: BTreeMap<String, Vec<clipping::DeviceClipBounds>>,
+    clip_rect_count: usize,
     source_contract: Option<source_contract::SourceContract>,
+    fixed_window: bool,
+    destination_extent: Option<(f64, f64)>,
     /// ExtTextOut 순서에 대응하는 폭 없는 공백의 장치 좌표 [x, top, bottom].
     zero_width_spaces: VecDeque<Option<[i32; 3]>>,
 }
@@ -46,6 +49,18 @@ impl SVGPlayer {
 
     pub(crate) fn with_zero_width_spaces(mut self, spaces: VecDeque<Option<[i32; 3]>>) -> Self {
         self.zero_width_spaces = spaces;
+        self
+    }
+
+    /// Placeable OLE는 선언한 창을 목적 개체 크기에 독립 축으로 투영한다.
+    pub(crate) fn with_fixed_window(mut self) -> Self {
+        self.fixed_window = true;
+        self
+    }
+
+    /// OLE 그림을 원래 목적 크기에 그릴 때의 최소 장치 펜 폭을 보존한다.
+    pub(crate) fn with_destination_extent(mut self, width: f64, height: f64) -> Self {
+        self.destination_extent = Some((width, height));
         self
     }
 
@@ -100,6 +115,34 @@ impl SVGPlayer {
     fn selected_pen(&self) -> &Pen {
         &self.object_selected.pen
     }
+
+    /// 선택한 펜의 획. 뷰포트 안 하위 그림이면 펜 폭도 장치 길이로 옮긴다.
+    fn selected_stroke(&self) -> Stroke {
+        let (fx, _) = self.context_current.window.size_factor();
+        Stroke::from(self.selected_pen().clone()).scale_width(fx)
+    }
+
+    /// 뷰포트 안 하위 그림의 글꼴 높이를 장치 길이로 다시 적는다.
+    fn with_device_font_size(&self, text: Node) -> Node {
+        let height = self.object_selected.font.height.saturating_abs();
+        let scaled = self.device_len(height, true);
+        if scaled == height {
+            text
+        } else {
+            text.set("font-size", scaled)
+        }
+    }
+
+    /// 뷰포트 안 하위 그림의 논리 길이를 장치 길이로 옮긴다(뷰포트가 없으면 그대로).
+    fn device_len(&self, value: i16, vertical: bool) -> i16 {
+        let (fx, fy) = self.context_current.window.size_factor();
+        let f = if vertical { fy } else { fx };
+        if f == 1.0 {
+            value
+        } else {
+            (f32::from(value) * f).round() as i16
+        }
+    }
 }
 
 impl crate::wmf::converter::Player for SVGPlayer {
@@ -116,6 +159,8 @@ impl crate::wmf::converter::Player for SVGPlayer {
             elements,
             clip_bounds,
             source_contract,
+            fixed_window,
+            destination_extent,
             ..
         } = self;
 
@@ -138,7 +183,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         // [fuzz] 요소 좌표는 포화된 i32 끝값일 수 있다 — 합·차를 포화시킨다.
         let mut vb_right = vb_x.saturating_add(vb_w_i32);
         let mut vb_bottom = vb_y.saturating_add(vb_h_i32);
-        for elem in elements.iter() {
+        for elem in elements.iter().filter(|_| !fixed_window) {
             // 출력에 적용한 같은 물리 클립만 표시 외곽에도 반영한다.
             // 큰 원본 비트맵의 잘린 부분으로 viewBox를 늘리면 남은 그림까지 축소된다.
             let (max_x, max_y) = clipping::visible_element_maxima(elem, &clip_bounds);
@@ -186,7 +231,16 @@ impl crate::wmf::converter::Player for SVGPlayer {
         // `Window::to_device` 가 이미 끝냈다(장치 좌표 = viewBox 좌표). 예전의
         // `translate(0, vb_h) scale(1,-1)` 그룹은 창 바닥이 논리 0 일 때만 맞는 특수식이라,
         // 원점이 0 인 y-up 창(bitmap.hwp OLE 표현, 156462405)의 그림을 viewBox 밖으로 보냈다.
-        for v in elements {
+        let min_width = destination_extent
+            .filter(|(width, height)| {
+                width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
+            })
+            .map(|(width, height)| (f64::from(vb_w_i32) / width).max(f64::from(vb_h_i32) / height))
+            .filter(|width| width.is_finite() && *width > 0.0);
+        for mut v in elements {
+            if let Some(min_width) = min_width {
+                v.preserve_minimum_stroke_width(min_width);
+            }
             document = document.add(v);
         }
 
@@ -692,7 +746,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn arc(mut self, record_number: usize, record: META_ARC) -> Result<Self, PlayError> {
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let start = {
             let point = self.context_current.point_s_to_absolute_point(&PointS {
                 x: record.x_start_arc,
@@ -738,7 +792,13 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .move_to(format!("{} {}", start.x, start.y))
             .elliptical_arc_to(format!(
                 "{} {} {} {} {} {} {}",
-                rx, ry, 0, large_arc, 0, end.x, end.y
+                self.device_len(rx, false),
+                self.device_len(ry, true),
+                0,
+                large_arc,
+                0,
+                end.x,
+                end.y
             ));
         let path = Node::new("path").set("fill", "none").set("d", data);
         let path = stroke.set_props(path);
@@ -789,7 +849,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             Fill::Value { value } => value,
         };
         let fill_rule = self.context_current.poly_fill_rule();
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
 
         // SVG arc parameters:
         // - always small arc (large_arc=0)
@@ -800,7 +860,12 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .move_to(format!("{} {}", p1.x, p1.y))
             .elliptical_arc_to(format!(
                 "{} {} 0 {} {} {} {}",
-                rx, ry, large_arc, sweep, p2.x, p2.y
+                self.device_len(rx, false),
+                self.device_len(ry, true),
+                large_arc,
+                sweep,
+                p2.x,
+                p2.y
             ))
             .line_to(format!("{} {}", center.x, center.y))
             .close();
@@ -835,7 +900,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let fill = match Fill::from(self.selected_brush().clone()) {
             Fill::Pattern { pattern } => {
                 let id = self.issue_definition_id();
@@ -860,8 +925,8 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("fill-rule", fill_rule.as_str())
             .set("cx", point.x)
             .set("cy", point.y)
-            .set("rx", rx)
-            .set("ry", ry);
+            .set("rx", self.device_len(rx, false))
+            .set("ry", self.device_len(ry, true));
         let ellipse = stroke.set_props(ellipse);
 
         self.push_element(record_number, ellipse);
@@ -1096,6 +1161,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         }
 
         let (mut text, mut styles) = self.object_selected.font.set_props(text, &point);
+        text = self.with_device_font_size(text);
 
         if let Some(shape_inside) = shape_inside {
             styles.push(shape_inside);
@@ -1206,7 +1272,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn line_to(mut self, record_number: usize, record: META_LINETO) -> Result<Self, PlayError> {
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let point = {
             let point = self.context_current.point_s_to_absolute_point(&PointS {
                 x: record.x,
@@ -1272,14 +1338,20 @@ impl crate::wmf::converter::Player for SVGPlayer {
         };
         let fill_rule = self.context_current.poly_fill_rule();
 
+        let dest = self.context_current.blit_dest_rect(
+            record.x_left,
+            record.y_left,
+            record.width,
+            record.height,
+        );
         let rect = Node::new("rect")
             .set("fill", fill.as_str())
             .set("fill-rule", fill_rule.as_str())
             .set("stroke", "none")
-            .set("x", record.x_left)
-            .set("y", record.y_left)
-            .set("height", record.height)
-            .set("width", record.width);
+            .set("x", dest.x)
+            .set("y", dest.y)
+            .set("height", dest.height)
+            .set("width", dest.width);
 
         self.push_element(record_number, rect);
 
@@ -1321,7 +1393,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("ry", ry);
         let ellipse = stroke.set_props(ellipse);
 
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let p1 = {
             let point = self.context_current.point_s_to_absolute_point(&PointS {
                 x: record.x_radial1,
@@ -1369,7 +1441,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn polyline(mut self, record_number: usize, record: META_POLYLINE) -> Result<Self, PlayError> {
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let Some(point) = record.a_points.first() else {
             return Err(PlayError::InvalidRecord {
                 cause: "aPoints[0] is not defined".to_owned(),
@@ -1420,7 +1492,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let fill = match Fill::from(self.selected_brush().clone()) {
             Fill::Pattern { pattern } => {
                 let id = self.issue_definition_id();
@@ -1470,7 +1542,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         record_number: usize,
         record: META_POLYPOLYGON,
     ) -> Result<Self, PlayError> {
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let fill = match Fill::from(self.selected_brush().clone()) {
             Fill::Pattern { pattern } => {
                 let id = self.issue_definition_id();
@@ -1569,7 +1641,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         record_number: usize,
         record: META_RECTANGLE,
     ) -> Result<Self, PlayError> {
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let fill = match Fill::from(self.selected_brush().clone()) {
             Fill::Pattern { pattern } => {
                 let id = self.issue_definition_id();
@@ -1636,7 +1708,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             return Ok(self);
         }
 
-        let stroke = Stroke::from(self.selected_pen().clone());
+        let stroke = self.selected_stroke();
         let fill = match Fill::from(self.selected_brush().clone()) {
             Fill::Pattern { pattern } => {
                 let id = self.issue_definition_id();
@@ -1661,10 +1733,10 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("fill-rule", fill_rule.as_str())
             .set("x", point.x)
             .set("y", point.y)
-            .set("height", height)
-            .set("width", width)
-            .set("rx", record.width)
-            .set("ry", record.height);
+            .set("height", self.device_len(height, true))
+            .set("width", self.device_len(width, false))
+            .set("rx", self.device_len(record.width, false))
+            .set("ry", self.device_len(record.height, true));
         let rect = stroke.set_props(rect);
 
         self.push_element(record_number, rect);
@@ -1732,6 +1804,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             .set("fill", self.context_current.text_color_as_css_color())
             .add(Node::new_text(text_content));
         let (text, styles) = self.object_selected.font.set_props(text, &point);
+        let text = self.with_device_font_size(text);
         let text = text.set("style", styles.join(""));
 
         let text = self.with_text_reference(text, record.y_start);
@@ -1902,7 +1975,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         };
         if let Some(rectangle) = rectangle {
             self.context_current.clipping_region = Some(rectangle.clone());
-            self.install_device_clip(record_number, &rectangle, false);
+            self.install_device_clip(record_number, &rectangle, false)?;
         } else {
             self.current_clip_id = None;
             self.context_current.clipping_region = None;
@@ -1995,11 +2068,19 @@ impl crate::wmf::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn exclude_clip_rect(
-        self,
+        mut self,
         record_number: usize,
         record: META_EXCLUDECLIPRECT,
     ) -> Result<Self, PlayError> {
-        info!("META_EXCLUDECLIPRECT: not implemented");
+        self.exclude_device_clip(
+            record_number,
+            &Rect {
+                left: record.left,
+                top: record.top,
+                right: record.right,
+                bottom: record.bottom,
+            },
+        )?;
         Ok(self)
     }
 
@@ -2028,7 +2109,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             bottom,
         };
         self.context_current = self.context_current.clipping_region(rectangle.clone());
-        self.install_device_clip(record_number, &rectangle, true);
+        self.install_device_clip(record_number, &rectangle, true)?;
 
         Ok(self)
     }
@@ -2157,11 +2238,18 @@ impl crate::wmf::converter::Player for SVGPlayer {
         err(level = tracing::Level::ERROR, Display),
     ))]
     fn scale_viewport_ext(
-        self,
+        mut self,
         record_number: usize,
         record: META_SCALEVIEWPORTEXT,
     ) -> Result<Self, PlayError> {
-        info!("META_SCALEVIEWPORTEXT: not implemented");
+        // 끼워 넣은 하위 메타파일이 자기 창을 바깥 그림의 한 영역에 놓는 방법이다.
+        // 이를 무시하면 하위 그림이 창 단위 그대로 왼쪽 위에 작게 찌그러진다.
+        self.context_current = self.context_current.viewport_scale(
+            record.x_num,
+            record.x_denom,
+            record.y_num,
+            record.y_denom,
+        );
         Ok(self)
     }
 

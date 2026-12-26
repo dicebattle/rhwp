@@ -469,7 +469,7 @@ impl EndnoteParaSource {
 }
 
 /// 페이지 분할 결과: 페이지별 콘텐츠 참조
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PaginationResult {
     /// 페이지별 콘텐츠 목록
     pub pages: Vec<PageContent>,
@@ -481,6 +481,8 @@ pub struct PaginationResult {
     /// PartialParagraph 로 pre-emit 된 문단 집합 — layout 의 마지막 fragment 뒤
     /// host 렌더(`render_deferred_rowbreak_host_text_after`) 이중 렌더 억제용.
     pub pre_emitted_host_paras: std::collections::HashSet<usize>,
+    /// [#10555] 앞 쪽 host 글줄 상자가 그 쪽 안에서 닫혀 넘어온 표의 문단 오프셋을 쓴 문단.
+    pub offset_spent_hosts: std::collections::HashSet<usize>,
     /// [#2015] pre-emit 한 host 텍스트 높이(px). layout 이 vert_offset 이중계상을 보정할 때 사용.
     pub pre_emitted_host_heights: std::collections::HashMap<usize, f64>,
     /// [#7418] pre-emit 한 host 글의 내용 높이(px, 마지막 줄간격 제외).
@@ -1741,43 +1743,51 @@ pub(crate) fn find_inline_control_target_page_with_storage<S: crate::storage::St
             )?
         }?;
 
-        // 1) 현재(마지막) 페이지의 current_items 검사 — 박스 line 이 여기 있으면 None (= 현재)
-        let in_current = current_items.iter().any(|item| match item {
-            PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
-            PageItem::PartialParagraph {
-                para_index,
-                start_line,
-                end_line,
-            } if *para_index == para_idx && (*start_line..*end_line).contains(&target_line) => true,
-            _ => false,
-        });
-        if in_current {
-            return None;
-        }
+        find_inline_line_target_page(pages, current_items, para_idx, target_line)
+    })
+}
 
-        // 2) 이전 페이지/단 검색
-        for (page_idx, page) in pages.iter().enumerate() {
-            for (col_idx, col) in page.column_contents.iter().enumerate() {
-                let hit = col.items.iter().any(|item| match item {
-                    PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
-                    PageItem::PartialParagraph {
-                        para_index,
-                        start_line,
-                        end_line,
-                    } if *para_index == para_idx
-                        && (*start_line..*end_line).contains(&target_line) =>
-                    {
-                        true
-                    }
-                    _ => false,
-                });
-                if hit {
-                    return Some((page_idx, col_idx));
+/// 저장 줄이나 현재 조판 결과에서 확정한 줄의 쪽·단 소유자를 찾는다.
+pub(crate) fn find_inline_line_target_page(
+    pages: &[PageContent],
+    current_items: &[PageItem],
+    para_idx: usize,
+    target_line: usize,
+) -> Option<(usize, usize)> {
+    // 1) 현재(마지막) 페이지의 current_items 검사 — 박스 line 이 여기 있으면 None (= 현재)
+    let in_current = current_items.iter().any(|item| match item {
+        PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
+        PageItem::PartialParagraph {
+            para_index,
+            start_line,
+            end_line,
+        } if *para_index == para_idx && (*start_line..*end_line).contains(&target_line) => true,
+        _ => false,
+    });
+    if in_current {
+        return None;
+    }
+
+    // 2) 이전 페이지/단 검색
+    for (page_idx, page) in pages.iter().enumerate() {
+        for (col_idx, col) in page.column_contents.iter().enumerate() {
+            let hit = col.items.iter().any(|item| match item {
+                PageItem::FullParagraph { para_index } if *para_index == para_idx => true,
+                PageItem::PartialParagraph {
+                    para_index,
+                    start_line,
+                    end_line,
+                } if *para_index == para_idx && (*start_line..*end_line).contains(&target_line) => {
+                    true
                 }
+                _ => false,
+            });
+            if hit {
+                return Some((page_idx, col_idx));
             }
         }
-        None
-    })
+    }
+    None
 }
 
 /// TAC 개체가 소유한 저장 줄을 **기하**로 짚는다 — 저장 `line_height` 가 개체의 흐름

@@ -28,8 +28,10 @@ use crate::paint::{PaintOp, TextDecorationKind};
 use std::fmt::Write as _;
 
 mod char_overlap;
+mod image_uri;
 #[cfg(not(target_arch = "wasm32"))]
 mod italic_fonts;
+mod pdf_spaces;
 mod pua_glyph;
 mod stroke_pattern;
 
@@ -158,6 +160,7 @@ pub enum FontEmbedMode {
 pub struct SvgRenderer {
     /// SVG 출력 버퍼
     output: super::svg_buffer::SvgBuffer,
+    image_uris: image_uri::ImageUris,
     /// 그라데이션 정의 버퍼 (<defs> 내부)
     defs: Vec<String>,
     /// 그라데이션 ID 카운터
@@ -252,6 +255,10 @@ pub struct SvgRenderer {
     /// 직교 장치 선에만 raster 힌트를 전달한다. 그룹 변환을 벗어나면 이전 상태로 복원한다.
     axis_stroke_hint_allowed: bool,
     axis_stroke_hint_stack: Vec<bool>,
+    /// 이 SVG를 PDF로 바꾼다. 낱말 사이 공백을 글자층에 남긴다.
+    pub(crate) pdf_text_layer: bool,
+    /// 공백을 앞 글자에 붙일 때 확인하는 현재 글줄.
+    pdf_text_line: Option<pdf_spaces::Line>,
 }
 
 /// 디버그 오버레이용 문단 경계 정보
@@ -405,6 +412,7 @@ impl SvgRenderer {
     pub fn new() -> Self {
         Self {
             output: Default::default(),
+            image_uris: Default::default(),
             defs: Vec::new(),
             gradient_counter: 0,
             clip_counter: 0,
@@ -440,6 +448,8 @@ impl SvgRenderer {
             active_decoration_width: None,
             axis_stroke_hint_allowed: true,
             axis_stroke_hint_stack: Vec::new(),
+            pdf_text_layer: false,
+            pdf_text_line: None,
         }
     }
 
@@ -453,6 +463,7 @@ impl SvgRenderer {
         maximum: usize,
         reservation: std::sync::Arc<dyn crate::storage::Reservation>,
     ) {
+        self.image_uris.disable();
         self.output.bounded(maximum, reservation);
     }
 
@@ -1261,18 +1272,14 @@ impl SvgRenderer {
                         node.bbox.x, node.bbox.y,
                     ));
                 }
-                let equation_svg = if self.profile == crate::paint::RenderProfile::Print {
-                    std::borrow::Cow::Owned(
-                        super::equation::svg_render::render_equation_svg_with_fallback(
-                            &eq.layout_box,
-                            &eq.color_str,
-                            eq.font_size,
-                            &|family, glyph| self.source_font_coverage.covers(family, glyph),
-                        ),
-                    )
-                } else {
-                    std::borrow::Cow::Borrowed(&*eq.svg_content)
-                };
+                #[cfg(not(target_arch = "wasm32"))]
+                self.prepare_embedded_equation_font_coverage(&eq.svg_content);
+                let equation_svg = super::equation::svg_render::render_equation_svg_with_fallback(
+                    &eq.layout_box,
+                    &eq.color_str,
+                    eq.font_size,
+                    &|family, glyph| self.source_font_coverage.covers(family, glyph),
+                );
                 self.output.push_str(&equation_svg);
                 self.output.push_str("</g>\n");
                 // 폰트 임베딩: 수식에서 사용된 글자 수집
@@ -1566,6 +1573,16 @@ impl SvgRenderer {
             }
         }
 
+        let group_transform = match &node.node_type {
+            RenderNodeType::Group(group) => group.paint_transform,
+            _ => None,
+        };
+        if let Some([a, b, c, d, e, f]) = group_transform {
+            self.output.push_str(&format!(
+                "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\">\n"
+            ));
+        }
+
         // [Issue #1167] 자식을 z-order plane 순서로 순회한다.
         // SVG 는 후순위가 위로 합성되므로, BehindText 그림(워터마크)은 본문(Flow)
         // 보다 먼저, InFrontOfText 그림(직인 등)은 본문보다 나중에 그려야 한다.
@@ -1588,6 +1605,10 @@ impl SvgRenderer {
             for child in &node.children {
                 self.render_node(child);
             }
+        }
+
+        if group_transform.is_some() {
+            self.output.push_str("</g>\n");
         }
 
         // 디버그 오버레이: skip 깊이 복원
@@ -2190,9 +2211,9 @@ impl SvgRenderer {
         };
         // 브라우저가 JPEG EXIF 방향으로 돌려 그리지 않게 한/글처럼 바이트 그대로의 방향을 둔다.
         let upright = crate::renderer::image_resolver::upright_jpeg(render_bytes);
-        let base64_data = base64::engine::general_purpose::STANDARD
-            .encode(upright.as_deref().unwrap_or(render_bytes));
-        let data_uri = format!("data:{};base64,{}", render_mime, base64_data);
+        let data_uri = self
+            .image_uris
+            .encode(render_mime, upright.as_deref().unwrap_or(render_bytes));
 
         let effect_filter_id = if preserve_color_watermark || adjustments_baked {
             None
@@ -2521,9 +2542,9 @@ impl SvgRenderer {
 
         // 브라우저가 JPEG EXIF 방향으로 돌려 그리지 않게 한/글처럼 바이트 그대로의 방향을 둔다.
         let upright = crate::renderer::image_resolver::upright_jpeg(&render_data);
-        let base64_data = base64::engine::general_purpose::STANDARD
-            .encode(upright.as_deref().unwrap_or(&render_data));
-        let data_uri = format!("data:{};base64,{}", render_mime, base64_data);
+        let data_uri = self
+            .image_uris
+            .encode(render_mime, upright.as_deref().unwrap_or(&render_data));
 
         let fill_mode = img.fill_mode.unwrap_or(ImageFillMode::FitToSize);
         let image_size = parse_image_dimensions(&render_data)
@@ -3617,6 +3638,8 @@ impl Renderer for SvgRenderer {
         self.width = width;
         self.height = height;
         self.output.clear();
+        self.pdf_text_line = None;
+        self.image_uris.clear();
         self.defs.clear();
         self.defs_ids.clear();
         self.gradient_counter = 0;
@@ -3639,6 +3662,7 @@ impl Renderer for SvgRenderer {
     }
 
     fn end_page(&mut self) {
+        self.image_uris.clear();
         // 디버그 오버레이 출력
         if self.debug_overlay {
             self.render_debug_overlay();
@@ -3714,6 +3738,7 @@ impl Renderer for SvgRenderer {
 
         let color = color_to_svg(style.color);
         let base_font_size = style.effective_font_size();
+        self.begin_pdf_text_run(y);
         // 위첨자/아래첨자는 레이아웃 advance 는 원래 run 기준으로 유지하고,
         // 실제 SVG glyph 크기와 baseline 만 Canvas/HTML 출력과 동일하게 조정한다.
         let (font_size, y) = style.script_draw_metrics(base_font_size, y);
@@ -4022,6 +4047,7 @@ impl Renderer for SvgRenderer {
                 let cluster_str = painted.as_ref();
                 // 공백의 저장 전진폭·장식은 유지하되 글꼴의 잘못된 NBSP 윤곽선은 그리지 않는다.
                 if super::text_glyph_visibility::is_nonprinting_cluster(cluster_str) {
+                    self.keep_pdf_space(cluster_str);
                     continue;
                 }
                 if cluster_str == "-" {
@@ -4271,7 +4297,11 @@ impl Renderer for SvgRenderer {
                     self.draw_top_underline(x, y, x + text_width, &ul_color, &top, left);
                 } else if let Some(lines) = multi {
                     for (dy_em, width_em) in lines {
-                        let ly = y + font_size * dy_em;
+                        let ly = y
+                            + font_size * dy_em
+                            + crate::renderer::text_decoration::bottom_underline_shift(
+                                style, font_size,
+                            );
                         self.output.push_str(&format!(
                         "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>\n",
                         x,
@@ -4286,8 +4316,9 @@ impl Renderer for SvgRenderer {
                     let ul_y = match style.underline {
                         UnderlineType::Top => y - font_size + 1.0,
                         _ => {
-                            y + font_size
-                                * crate::renderer::text_decoration::UNDERLINE_BASELINE_RATIO
+                            y + crate::renderer::text_decoration::bottom_underline_offset(
+                                style, font_size,
+                            )
                         }
                     };
                     self.draw_line_shape(
@@ -4535,9 +4566,9 @@ impl Renderer for SvgRenderer {
             };
         // 브라우저가 JPEG EXIF 방향으로 돌려 그리지 않게 한/글처럼 바이트 그대로의 방향을 둔다.
         let upright = crate::renderer::image_resolver::upright_jpeg(&render_data);
-        let base64_data = base64::engine::general_purpose::STANDARD
-            .encode(upright.as_deref().unwrap_or(&render_data));
-        let data_uri = format!("data:{};base64,{}", render_mime, base64_data);
+        let data_uri = self
+            .image_uris
+            .encode(render_mime, upright.as_deref().unwrap_or(&render_data));
         self.output.push_str(&format!(
             "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{}\"/>\n",
             x, y, w, h, data_uri,
@@ -4759,14 +4790,18 @@ pub(crate) fn compute_image_crop_src(
                     .then(|| crop_end as f64 / img_px)
                     .filter(|scale| scale.is_finite() && *scale > 0.0)
             };
-            match (axis_scale(cl, cr, img_w_px), axis_scale(ct, cb, img_h_px)) {
-                (Some(sx), Some(sy)) => {
-                    let scale = sx.max(sy);
-                    Some((scale, scale))
-                }
-                (Some(scale), None) | (None, Some(scale)) => Some((scale, scale)),
-                (None, None) => None,
-            }
+            let scale = match (axis_scale(cl, cr, img_w_px), axis_scale(ct, cb, img_h_px)) {
+                (Some(sx), Some(sy)) => sx.max(sy),
+                (Some(scale), None) | (None, Some(scale)) => scale,
+                (None, None) => return None,
+            };
+            // 한 축의 0 시작 끝점을 전체 범위로 본 가정은 다른 축의 자르기 끝점이
+            // 디코딩 그림 밖으로 나가면 성립하지 않는다(그 축도 잘린 경계였다).
+            // 자르기 창은 그림 안에 있어야 하므로 이 후보를 버리고 표준 단위로 간다.
+            // 운문산 5장 17쪽 그림: 아래 끝 116537/1632px = 71.4 이면 오른쪽 끝
+            // 115155 가 1612px 로 1550px 그림을 넘는다. 75 HU/px 면 1535·1554px.
+            let within = |end: i32, img_px: f64| f64::from(end) / scale <= img_px + 1.0;
+            (within(cr, img_w_px) && within(cb, img_h_px)).then_some((scale, scale))
         })
         .unwrap_or((HU_PER_PX, HU_PER_PX));
     let src_x = cl as f64 / scale_x;

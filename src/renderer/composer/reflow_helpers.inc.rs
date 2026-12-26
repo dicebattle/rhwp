@@ -639,10 +639,13 @@ pub(crate) fn recompose_horizontal_cell_lines_for_width_with_storage<S: crate::s
     let _: () = {
         let stored_geometry_policy = stored_geometry_policy.into();
         let style = styles.para_styles.get(para.para_shape_id as usize);
-        let stored_minimum_width = (repair_stored_overflow
-            && !stored_geometry_policy.requires_realign)
-            .then(|| stored_minimum_cell_row_width(para, cell_inner_width_px, style, dpi))
-            .flatten();
+        let stored_minimum_width = stored_minimum_cell_row_width(
+            stored_geometry_policy,
+            para,
+            cell_inner_width_px,
+            style,
+            dpi,
+        );
         let cell_box = stored_minimum_width.map_or_else(
             || ParagraphBox::content_for_style(cell_inner_width_px, style, dpi),
             |minimum| ParagraphBox::content(0..minimum),
@@ -731,6 +734,7 @@ pub(crate) fn stored_rows_are_stale(
         inner_width_px,
         styles,
         frame,
+        false,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -844,6 +848,51 @@ fn stored_footnote_row_overflows<S: crate::storage::Storage>(
     Ok(false)
 }
 
+/// 저장 뒤 글꼴 프로그램이 바뀌어 여러 줄의 경계를 재검토해야 하는 경우.
+pub(crate) fn stored_advances_changed<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    Ok(styles.hangul2024_layout
+        && styles.stored_rows_before_hancom_2024
+        && composed.lines.len() >= 2
+        && (stored_rows_hold_resupplied_glyph(composed, styles, storage)?
+            || stored_rows_hold_replaced_human_myeongjo(composed, styles, storage)?))
+}
+
+/// 단일 행 셀로 닫힌 인라인 표에 한해, 저장 줄을 만든 전진과 현재 전진이
+/// 다르면 행 높이도 재측정한다. 병합 셀의 다중 행 제약과 분할 조각의
+/// 예약 높이는 한 행의 줄 수만으로 대체할 수 없다.
+pub(crate) fn uses_independent_inline_rows(
+    table: &crate::model::table::Table,
+    styles: &ResolvedStyleSet,
+) -> bool {
+    styles.hangul2024_layout
+        && styles.stored_rows_before_hancom_2024
+        && table.common.treat_as_char
+        && table.cells.iter().all(|cell| cell.row_span == 1)
+}
+
+pub(crate) fn inline_table_advances_changed<S: crate::storage::Storage>(
+    table: &crate::model::table::Table,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    if !uses_independent_inline_rows(table, styles) {
+        return Ok(false);
+    }
+    for para in table.cells.iter().flat_map(|cell| &cell.paragraphs) {
+        if para.line_segs.len() > 1 && !super::para_has_no_stored_line_segs(para) {
+            let composed = compose_paragraph_in_context_with_storage(para, styles, storage)?;
+            if stored_advances_changed(&composed, styles, storage)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     composed: &ComposedParagraph,
     para: &Paragraph,
@@ -852,6 +901,7 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     // "한 줄로 입력"(SQUEEZE) 칸. 한/글은 저장 줄 하나에 글을 밀어 넣고 넘치면 겹쳐 찍으므로
     // 과밀만으로는 저장 줄 나눔이 낡았다고 보지 않는다.
     frame: &LayoutFrame,
+    hwpx_stored_layout: bool,
     storage: &S,
 ) -> Result<bool, S::Error> {
     Ok({
@@ -878,12 +928,26 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
         // 나눈 것이라, 한/글 2024 는 그 문단을 새 전진으로 다시 나눈다 — 신구대비표
         // (한/글 7.5 저장) 1쪽 `제1조(목적) … 「조달사업에 관한 법률 / 시행령」…` 저장 줄을
         // 한/글 2024 Print 는 `… 법률 / 시행령」제9조의3 …` 대신 글자 단위로 당겨 채운다.
-        // 굵은 휴먼명조도 이전 제품에서 저장한 줄만 전진이 달라질 수 있다.
+        // 휴먼명조 HFT를 TrueType으로 바꿔 재는 경우도 이전 제품의 저장 줄을 다시 나눈다.
         // 2024에서 저장한 줄은 새 전진을 이미 반영하므로 줄 경계의 공백을 보존한다.
-        if styles.stored_rows_before_hancom_2024
-            && composed.lines.len() >= 2
-            && (stored_rows_hold_resupplied_glyph(composed, styles, storage)?
-                || stored_rows_hold_retracked_bold(composed, styles, storage)?)
+        // 저장 행을 확정한 줄은 같은 가로 상자에서 글꼴 교체만으로 무효화하지 않는다.
+        // 편집, 폭 변경, 실제 넘침 등 독립적인 재조판 조건은 그대로 검사한다.
+        let owns_row = para.layout_owns_row_height
+            && !para.cell_format_vpos_dirty
+            && stored_word_tail::stored_rows_match_paragraph_box(
+                para,
+                &ParagraphBox::content(frame.horizontal.clone()),
+            );
+        if !owns_row && stored_advances_changed(composed, styles, storage)?
+            && !(hwpx_stored_layout
+                && para.controls.iter().all(line_breaking::control_is_width_neutral_marker)
+                && !para.text.chars().any(char::is_control)
+                && !para.cell_format_vpos_dirty
+                && stored_word_tail::stored_rows_match_paragraph_box(
+                    para, &ParagraphBox::content(frame.horizontal.clone()),
+                )
+                && !stored_rows_hold_resupplied_glyph(composed, styles, storage)?
+                && mixed_human_myeongjo_emphasis(composed, styles, storage)?)
         {
             return Ok(true);
         }
@@ -960,9 +1024,34 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     })
 }
 
-/// 저장 줄 안에 굵기 전진이 저장 당시 프로그램과 달라진 굵은 한글이 있는가
-/// (`legacy_font_advances::stored_bold_advance_program_changed`).
-fn stored_rows_hold_retracked_bold<S: crate::storage::Storage>(
+/// HWPX에서 같은 휴먼명조의 굵기만 달라지는 본문은 저장한 줄 경계를 따른다.
+/// 다른 한글 글꼴이 섞인 문단과 영문 대체 프로그램을 쓰는 문단은 그대로 다시 잰다.
+fn mixed_human_myeongjo_emphasis<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    let mut regular = false;
+    let mut bold = false;
+    for run in composed.lines.iter().flat_map(|line| &line.runs) {
+        if !run.text.chars().any(|c| ('가'..='힣').contains(&c)) {
+            continue;
+        }
+        let style = run.try_text_style(styles, storage)?;
+        if !style.source_font_is_hft
+            || !crate::renderer::legacy_font_advances::uses_human_myeongjo_replacement_metrics(&style)
+        {
+            return Ok(false);
+        }
+        bold |= style.bold;
+        regular |= !style.bold;
+    }
+    Ok(regular && bold)
+}
+
+/// 저장 줄의 휴먼명조 한글을 원본과 다른 글꼴 프로그램으로 재는가
+/// (`legacy_font_advances::uses_human_myeongjo_replacement_metrics`).
+fn stored_rows_hold_replaced_human_myeongjo<S: crate::storage::Storage>(
     composed: &ComposedParagraph,
     styles: &ResolvedStyleSet,
     storage: &S,
@@ -970,16 +1059,30 @@ fn stored_rows_hold_retracked_bold<S: crate::storage::Storage>(
     if !styles.hangul2024_layout {
         return Ok(false);
     }
-    for run in composed.lines.iter().flat_map(|line| line.runs.iter()) {
-        if !run
-            .text
-            .chars()
-            .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
-        {
+    // 보통 굵기의 한글은 HFT와 대체 프로그램의 전진이 모두 전각이다.
+    // 같은 휴먼명조라도 한글 HFT와 다른 영문 프로그램을 함께 쓴 문단은
+    // 2024에서 한 프로그램으로 합쳐질 때 공백·구두점과 줄 경계가 바뀐다.
+    // HCI Poppy 등 별도 영문 글꼴은 이 전환에 참여하지 않는다.
+    let mut hangul_hft = false;
+    let mut latin_replacement = false;
+    for run in composed.lines.iter().flat_map(|line| &line.runs) {
+        let hangul = run.text.chars().any(|c| ('가'..='힣').contains(&c));
+        let latin = run.lang_index == 1 && run.text.bytes().any(|b| b.is_ascii_graphic());
+        if !hangul && !latin {
             continue;
         }
         let style = run.try_text_style(styles, storage)?;
-        if crate::renderer::legacy_font_advances::stored_bold_advance_program_changed(&style) {
+        if !crate::renderer::legacy_font_advances::uses_human_myeongjo_replacement_metrics(&style) {
+            continue;
+        }
+        if hangul && style.source_font_is_hft {
+            if style.bold {
+                return Ok(true);
+            }
+            hangul_hft = true;
+        }
+        latin_replacement |= latin && !style.source_font_is_hft;
+        if hangul_hft && latin_replacement {
             return Ok(true);
         }
     }

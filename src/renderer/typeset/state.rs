@@ -915,7 +915,25 @@ impl TypesetState {
             control_index: ctrl_idx,
         });
         lanes.place(Some(ctrl_idx), x_start, x_end, raw_top, reserved_height);
-        self.data.current_height = self.data.current_height.max(lanes.max_bottom());
+        let flow_end = match resolved {
+            Some(frame)
+                if matches!(
+                    frame.flow,
+                    crate::renderer::float_placement::ParagraphFloatFlow::ComputedEmptyHost { .. }
+                ) =>
+            {
+                frame.paragraph_end(self.data.current_height, 0.0)
+            }
+            _ => lanes.max_bottom(),
+        };
+        self.data.current_height = self.data.current_height.max(flow_end);
+    }
+
+    pub(super) fn opens_deferred_table_page(&self, index: usize) -> bool {
+        self.data
+            .deferred_table_controls
+            .first()
+            .is_some_and(|item| item.before_break == Some(index))
     }
 
     pub(super) fn has_deferred_table_controls(&self) -> bool {
@@ -943,7 +961,10 @@ impl TypesetState {
             current_height: self.data.current_height,
             base_column_height: self.base_available_height(),
             vpos_page_base: self.data.vpos_page_base,
+            vpos_col_anchor: self.data.vpos_col_anchor,
             current_items: &self.data.current_items,
+            carried_frame: !self.data.page_start_stored_frames.is_empty()
+                && self.data.current_height > 0.0,
         }
     }
 

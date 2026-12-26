@@ -56,6 +56,8 @@ export class CursorState {
   private focusedGeometryRevision: number | null = null;
   /** mutation 직후 다음 moveTo 한 번에만 소비하는 focused geometry transition. */
   private preparedFocusedGeometry: FocusedCellCursorGeometry | null = null;
+  /** 패치된 줄에서 확인한 조합 시작점. 이동이 승인된 revision에서만 유효하다. */
+  private focusedCompositionStart: { anchor: DocumentPosition; rect: CursorRect; revision: number } | null = null;
 
   /** 수직 이동 시 원래 X 좌표를 기억 (§6.4.4 preferred X) */
   private preferredX: number | null = null;
@@ -423,7 +425,7 @@ export class CursorState {
     try {
       const paraCount = this.wasm.getParagraphCount(pos.sectionIndex);
       if (pos.paragraphIndex < 0 || pos.paragraphIndex >= paraCount) return false;
-      const len = this.wasm.getParagraphLength(pos.sectionIndex, pos.paragraphIndex);
+      const len = this.wasm.getParagraphLength(pos.sectionIndex, pos.paragraphIndex, true);
       return pos.charOffset >= 0 && pos.charOffset <= len;
     } catch {
       // 조회 자체가 실패하면 그 위치를 실재한다고 말할 수 없다.
@@ -467,6 +469,9 @@ export class CursorState {
 
   /** 두 DocumentPosition을 비교한다 (-1: a<b, 0: a==b, 1: a>b) */
   static comparePositions(a: DocumentPosition, b: DocumentPosition): number {
+    // 문단 번호와 셀 경로는 구역 안에서만 유일하다.
+    if (a.sectionIndex !== b.sectionIndex) return a.sectionIndex < b.sectionIndex ? -1 : 1;
+
     // 본문↔셀 혼합 비교: 셀 컨텍스트가 다르면 parentParaIndex 기준으로 비교
     const aInCell = a.parentParaIndex !== undefined;
     const bInCell = b.parentParaIndex !== undefined;
@@ -506,7 +511,6 @@ export class CursorState {
 
     if (!aInCell && !bInCell) {
       // 둘 다 본문
-      if (a.sectionIndex !== b.sectionIndex) return a.sectionIndex < b.sectionIndex ? -1 : 1;
       if (a.paragraphIndex !== b.paragraphIndex) return a.paragraphIndex < b.paragraphIndex ? -1 : 1;
       if (a.charOffset !== b.charOffset) return a.charOffset < b.charOffset ? -1 : 1;
       return 0;
@@ -560,7 +564,10 @@ export class CursorState {
    * 준비가 실패하면 mutation 뒤의 직전 rect는 더 이상 현재 문서의 exact geometry가
    * 아니므로 invalid로 두고, moveTo가 기존 WASM exact query로 복구하게 한다.
    */
-  prepareFocusedCellCursorGeometry(geometry: FocusedCellCursorGeometry): boolean {
+  prepareFocusedCellCursorGeometry(
+    geometry: FocusedCellCursorGeometry,
+    compositionAnchor: DocumentPosition | null = null,
+  ): boolean {
     this.preparedFocusedGeometry = null;
     const revisionMatches = this.focusedGeometryRevision === null
       || geometry.baseRevision === this.focusedGeometryRevision;
@@ -577,13 +584,36 @@ export class CursorState {
       this.invalidateFocusedCellCursorGeometry();
       return false;
     }
+    // 경로 조회로 얻은 this.rect는 run 상단을 가리킨다. 조합 글자는 평면 셀
+    // 조회처럼 기준선에 맞춰야 하므로 해당 편집에서 받은 시작점만 사용한다.
+    const start = geometry.start;
+    const cell = this.rect.cellBounds;
+    const bounds = start?.rect.cellBounds;
+    if (compositionAnchor && start && cell && bounds
+      && start.rect.cellOverflowed === false && start.rect.pageIndex === this.rect.pageIndex
+      && cell.x === bounds.x && cell.y === bounds.y && cell.w === bounds.w && cell.h === bounds.h
+      && CursorState.sameFocusedCellPosition(start.position, compositionAnchor)
+      && (CursorState.sameFocusedCellPosition(geometry.source, compositionAnchor)
+        || this.getFocusedCompositionStart(compositionAnchor))) {
+      this.focusedCompositionStart = { anchor: start.position, rect: start.rect, revision: geometry.revision };
+    } else {
+      this.focusedCompositionStart = null;
+    }
     this.preparedFocusedGeometry = geometry;
     return true;
+  }
+
+  getFocusedCompositionStart(anchor: DocumentPosition): CursorRect | null {
+    const start = this.focusedCompositionStart;
+    if (!start || !this.focusedGeometryValid || start.revision !== this.focusedGeometryRevision
+      || !CursorState.sameFocusedCellPosition(start.anchor, anchor)) return null;
+    return { ...start.rect };
   }
 
   /** pagination commit/flush 또는 geometry 없는 mutation 뒤 다음 이동을 exact query로 강제한다. */
   invalidateFocusedCellCursorGeometry(): void {
     this.preparedFocusedGeometry = null;
+    this.focusedCompositionStart = null;
     this.focusedGeometryValid = false;
     this.focusedGeometryRevision = null;
   }
@@ -861,9 +891,9 @@ export class CursorState {
       if (useCellPath) {
         const path = cellPath!;
         const p = path.map((e, i) => i < path.length - 1 ? e : { ...e, cellParaIndex: paraIdx });
-        return this.wasm.getCellParagraphLengthByPath(sec, ppi!, JSON.stringify(p));
+        return this.wasm.getCellParagraphLengthByPath(sec, ppi!, JSON.stringify(p), true);
       }
-      return this.wasm.getCellParagraphLength(sec, ppi!, ci!, cei!, paraIdx);
+      return this.wasm.getCellParagraphLength(sec, ppi!, ci!, cei!, paraIdx, true);
     };
     const getParaCount = (): number => {
       if (useCellPath) {
@@ -1117,7 +1147,7 @@ export class CursorState {
       const paraCount = this.wasm.getParagraphCount(lastSec);
       if (paraCount > 0) {
         const lastPara = paraCount - 1;
-        const paraLen = this.wasm.getParagraphLength(lastSec, lastPara);
+        const paraLen = this.wasm.getParagraphLength(lastSec, lastPara, true);
         this.position = { sectionIndex: lastSec, paragraphIndex: lastPara, charOffset: paraLen };
       } else {
         this.position = { sectionIndex: lastSec, paragraphIndex: 0, charOffset: 0 };
@@ -1190,7 +1220,7 @@ export class CursorState {
           } else {
             // 문서 마지막 문단 끝
             const lastPara = paraCount - 1;
-            const paraLen = this.wasm.getParagraphLength(sec, lastPara);
+            const paraLen = this.wasm.getParagraphLength(sec, lastPara, true);
             this.position = { ...pos, paragraphIndex: lastPara, charOffset: paraLen };
           }
         }
@@ -1407,7 +1437,7 @@ export class CursorState {
         const paraCount = this.wasm.getCellParagraphCountByPath(sec, ppi, JSON.stringify(basePath));
         const lastCpi = paraCount > 0 ? paraCount - 1 : 0;
         const lastPath = cellPath.map((e, i) => i < cellPath.length - 1 ? e : { ...e, cellIndex: targetCellIdx, cellParaIndex: lastCpi });
-        const lastParaLen = this.wasm.getCellParagraphLengthByPath(sec, ppi, JSON.stringify(lastPath));
+        const lastParaLen = this.wasm.getCellParagraphLengthByPath(sec, ppi, JSON.stringify(lastPath), true);
         this.position = {
           sectionIndex: sec, paragraphIndex: lastCpi, charOffset: lastParaLen,
           parentParaIndex: ppi, controlIndex: cellPath[0].controlIndex,
@@ -1424,7 +1454,7 @@ export class CursorState {
       if (where === 'end') {
         const paraCount = this.wasm.getCellParagraphCount(sec, ppi, ci!, targetCellIdx);
         const lastCpi = paraCount > 0 ? paraCount - 1 : 0;
-        const lastParaLen = this.wasm.getCellParagraphLength(sec, ppi, ci!, targetCellIdx, lastCpi);
+        const lastParaLen = this.wasm.getCellParagraphLength(sec, ppi, ci!, targetCellIdx, lastCpi, true);
         this.position = {
           sectionIndex: sec, paragraphIndex: lastCpi, charOffset: lastParaLen,
           parentParaIndex: ppi, controlIndex: ci, cellIndex: targetCellIdx, cellParaIndex: lastCpi,
@@ -1463,8 +1493,8 @@ export class CursorState {
         cellPath.map((e, i) => i < cellPath.length - 1 ? e : { ...e, cellParaIndex: cpi });
       const lastPath = pathAtCpi(lastCpi);
       const lastLen = lastPath && useCellPath
-        ? this.wasm.getCellParagraphLengthByPath(sec, ppi, JSON.stringify(lastPath))
-        : this.wasm.getCellParagraphLength(sec, ppi, outer.controlIndex, outer.cellIndex, lastCpi);
+        ? this.wasm.getCellParagraphLengthByPath(sec, ppi, JSON.stringify(lastPath), true)
+        : this.wasm.getCellParagraphLength(sec, ppi, outer.controlIndex, outer.cellIndex, lastCpi, true);
       const atCpi = (cpi: number, charOffset: number): DocumentPosition => ({
         ...pos,
         paragraphIndex: cpi,
@@ -1794,13 +1824,13 @@ export class CursorState {
         this.position = { ...pos, charOffset: end };
       } else if (this._expandPhase === 3) {
         // 문단 전체 선택
-        const paraLen = this.wasm.getParagraphLength(sec, para);
+        const paraLen = this.wasm.getParagraphLength(sec, para, true);
         this.anchor = { ...pos, charOffset: 0 };
         this.position = { ...pos, charOffset: paraLen };
       } else if (this._expandPhase === 4) {
         // 구역 전체 선택
         const paraCount = this.wasm.getParagraphCount(sec);
-        const lastParaLen = this.wasm.getParagraphLength(sec, paraCount - 1);
+        const lastParaLen = this.wasm.getParagraphLength(sec, paraCount - 1, true);
         this.anchor = { sectionIndex: sec, paragraphIndex: 0, charOffset: 0 };
         this.position = { sectionIndex: sec, paragraphIndex: paraCount - 1, charOffset: lastParaLen };
       } else {
@@ -1808,7 +1838,7 @@ export class CursorState {
         const secCount = this.wasm.getSectionCount();
         const lastSec = secCount - 1;
         const lastParaCount = this.wasm.getParagraphCount(lastSec);
-        const lastParaLen = this.wasm.getParagraphLength(lastSec, lastParaCount - 1);
+        const lastParaLen = this.wasm.getParagraphLength(lastSec, lastParaCount - 1, true);
         this.anchor = { sectionIndex: 0, paragraphIndex: 0, charOffset: 0 };
         this.position = { sectionIndex: lastSec, paragraphIndex: lastParaCount - 1, charOffset: lastParaLen };
         this._expandPhase = 5; // cap

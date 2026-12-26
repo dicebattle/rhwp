@@ -64,6 +64,7 @@ impl TypesetState {
                 current_zone_layout: None,
                 on_first_multicolumn_page: false,
                 pending_body_wide_top_reserve: 0.0,
+                stored_square_section_flow: false,
                 visible_float_exclusions: Vec::new(),
                 page_anchored_bands: Vec::new(),
                 page_band_flow_starts: std::collections::HashMap::new(),
@@ -100,6 +101,7 @@ impl TypesetState {
                 prefilled_paras: std::collections::HashSet::new(),
                 prefilled_line_prefixes: std::collections::HashMap::new(),
                 pre_emitted_host_paras: std::collections::HashSet::new(),
+                offset_spent_hosts: std::collections::HashSet::new(),
                 pre_emitted_host_tails: std::collections::HashMap::new(),
                 restart_block_table_para: None,
                 pre_emitted_host_heights: std::collections::HashMap::new(),
@@ -236,11 +238,21 @@ impl TypesetState {
             .iter()
             .find(|line| !crate::renderer::typeset::is_synthetic_line_seg(line));
         if let (true, Some(seg)) = (stored_layout, stored_line) {
-            let stored_y = crate::renderer::hwpunit_to_px(
-                seg.vertical_pos
-                    .saturating_sub(self.data.vpos_page_base.unwrap_or(0)),
-                dpi,
-            );
+            // 저장 원점(`vpos_page_base`)은 단의 흐름 기준점(`vpos_col_anchor`)에 놓인다. 쪽
+            // 첫머리를 앞 쪽에서 이월한 개체가 차지하면 그 기준점은 0 이 아니다(2006 동해명칭
+            // 보고서 22쪽: 이월 그림 793.2px 아래 첫 문단 vpos 59491 이 원점, 다음 그림의 기준
+            // 문단 pi=266 vpos 64491 은 66.7px 이 아니라 859.9px).
+            let column_anchor = if self.data.vpos_page_base.is_some() {
+                self.data.vpos_col_anchor
+            } else {
+                0.0
+            };
+            let stored_y = column_anchor
+                + crate::renderer::hwpunit_to_px(
+                    seg.vertical_pos
+                        .saturating_sub(self.data.vpos_page_base.unwrap_or(0)),
+                    dpi,
+                );
             return (stored_y.is_finite() && stored_y >= 0.0).then(|| flow_y.min(stored_y));
         }
         if stored_line.is_some() {
@@ -594,6 +606,7 @@ impl TypesetState {
             .page_anchored_bands
             .push(crate::renderer::typeset::VisibleFloatExclusion {
                 para_index,
+                table_index: None,
                 top,
                 bottom,
             });
@@ -637,6 +650,7 @@ impl TypesetState {
             .page_anchored_bands
             .push(crate::renderer::typeset::VisibleFloatExclusion {
                 para_index,
+                table_index: None,
                 top,
                 bottom,
             });
@@ -686,6 +700,7 @@ impl TypesetState {
                 .page_anchored_bands
                 .push(crate::renderer::typeset::VisibleFloatExclusion {
                     para_index,
+                    table_index: None,
                     top,
                     bottom,
                 });
@@ -790,6 +805,7 @@ impl TypesetState {
                 .page_anchored_bands
                 .push(crate::renderer::typeset::VisibleFloatExclusion {
                     para_index: host_index,
+                    table_index: None,
                     top,
                     bottom,
                 });
@@ -1192,14 +1208,18 @@ impl TypesetState {
             {
                 continue;
             }
+            // [#10447] 첫 줄에 앵커돼 그 첫 줄을 자기 아래로 민 개체도 같다. 첫 줄 vpos 가
+            // `문단 원점 + 개체 상자` 인 사다리에서 띠는 리셋된 첫 줄 위, 새 쪽에 있다
+            // (2006 동해명칭 보고서 문단 561·722, 한/글 2020 Print 는 그림을 다음 쪽 맨 위에 그린다).
+            if crate::renderer::layout::control_line_seg_index(para, ctrl_idx) == Some(0)
+                && crate::renderer::layout::stored_own_band_first_line_origin_hu(para).is_some()
+            {
+                continue;
+            }
             // [#9396] 마지막 줄 앵커 개체가 다음 문단을 밀어낸 띠는 새 쪽의 저장 사다리
             // 안에 있다. 한/글은 개체를 host 의 줄과 함께 새 쪽에 그린다.
             if crate::renderer::layout::stored_band_after_last_anchor_line_offset_hu(
-                para,
-                next,
-                common,
-                i64::from(common.margin.top) + i64::from(common.margin.bottom),
-                ctrl_idx,
+                para, next, common, dpi, ctrl_idx,
             )
             .is_some()
             {
@@ -1660,6 +1680,46 @@ impl TypesetState {
         if jump_to > self.data.current_height + 0.5 {
             self.data.current_height = jump_to;
         }
+    }
+
+    /// [#10691] 다른 문단의 자리차지 표가 남긴 띠를 이 표가 위에서 가로지르면, 내려갈 띠의 아래 끝.
+    ///
+    /// 띠 안에서 시작하는 표는 문단 흐름이 이미 내렸으므로 여기서 보지 않는다. 한 띠 아래로 내린
+    /// 자리가 다음 띠 안이면 그 띠도 지난다. 그리기의 표 자리 계산과 같은 판정을 쓴다.
+    pub(in crate::renderer::typeset) fn crossed_table_band_bottom(
+        &self,
+        para_index: usize,
+        table: &crate::model::table::Table,
+        table_offset: f64,
+        table_height: f64,
+        paragraphs: &[Paragraph],
+    ) -> Option<f64> {
+        let flow_top = self.data.current_height;
+        self.data
+            .visible_float_exclusions
+            .iter()
+            .filter(|zone| zone.para_index != para_index && flow_top < zone.bottom - 0.5)
+            .fold(None, |moved, zone| {
+                let owner = zone
+                    .table_index
+                    .and_then(|control| paragraphs.get(zone.para_index)?.controls.get(control));
+                let Some(Control::Table(owner)) = owner else {
+                    return moved;
+                };
+                let starts_inside = moved.is_some_and(|top| top >= zone.top && top < zone.bottom);
+                let crosses = crate::renderer::float_placement::float_table_crosses_band(
+                    table,
+                    owner,
+                    moved.unwrap_or(flow_top + table_offset),
+                    table_height,
+                    zone.top,
+                );
+                if starts_inside || crosses {
+                    Some(zone.bottom)
+                } else {
+                    moved
+                }
+            })
     }
 
     pub(in crate::renderer::typeset) fn new_page_content(

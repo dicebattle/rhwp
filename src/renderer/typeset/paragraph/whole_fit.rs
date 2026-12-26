@@ -85,7 +85,52 @@ pub(super) fn inspect(
     // 일반 본문의 저장 span은 앞간격을 제외할 수 있다. 현재 배치 원점과
     // 저장 첫 줄이 같은 상자로 닫히면 축소 fit으로 본문 밖 줄을 수용하지 않는다.
     // 개체의 여백 spill과 편집 후 재조판은 별도 배치 계약을 유지한다.
-    let stored_first_line_bottom_outside_body = page.col_count == 1
+    // A saved one-line table note whose top lies within the body and
+    // whose next saved paragraph starts a new page owns its original page.
+    // The final-view forms in #7587 retain this line even when its bottom
+    // extends slightly into the lower margin. Require the preceding whole
+    // table and both saved rows to meet at the actual occupied flow end.
+    let saved_table_tail_note = page.col_count == 1
+        && page.profile.hwp5_stored_pagination_layout()
+        && !page.profile.session_edited()
+        && !strict_after_empty_host_float
+        && forced_page_break_line.is_none()
+        && para.controls.is_empty()
+        && para_has_visible_text(para)
+        && !para.stored_text_partition_is_dirty()
+        && para.line_segs.len() == 1
+        && fmt.line_heights.len() == 1
+        && matches!(page.current_items.last(), Some(PageItem::Table { para_index, .. }) if *para_index + 1 == para_idx)
+        && paragraphs
+            .get(para_idx + 1)
+            .and_then(|next| next.line_segs.first())
+            .is_some_and(|next| {
+                next.vertical_pos == 0 && !super::super::is_synthetic_line_seg(next)
+            })
+        && current_page_vpos_base
+            .and_then(|base| {
+                let current = para.line_segs.first()?;
+                let previous = paragraphs.get(para_idx.checked_sub(1)?)?.line_segs.last()?;
+                if super::super::is_synthetic_line_seg(current)
+                    || super::super::is_synthetic_line_seg(previous)
+                    || previous
+                        .vertical_pos
+                        .saturating_add(previous.line_height)
+                        .saturating_add(previous.line_spacing)
+                        != current.vertical_pos
+                {
+                    return None;
+                }
+                single_line_visible_bounds_px(para, base, dpi)
+            })
+            .is_some_and(|(top, bottom)| {
+                (top - page.current_height).abs() <= dpi / 7200.0
+                    && top <= available
+                    && bottom > available
+                    && bottom - available < bottom - top
+            });
+    let stored_first_line_bottom_outside_body = !saved_table_tail_note
+        && page.col_count == 1
         && (page.profile.hwp5_stored_pagination_layout() || page.profile.hwpx_stored_layout())
         && !page.profile.session_edited()
         && para.controls.is_empty()
@@ -127,7 +172,8 @@ pub(super) fn inspect(
                 })
             }))
             .is_some_and(|(cs, ns)| ns.vertical_pos < cs.vertical_pos);
-    let saved_single_line_bottom_fits = !strict_after_empty_host_float
+    let saved_single_line_bottom_fits = saved_table_tail_note
+        || !strict_after_empty_host_float
         && forced_page_break_line.is_none()
         && !omit_untrusted_empty
         && page.col_count == 1
@@ -274,7 +320,18 @@ pub(super) fn inspect(
             page.current_height,
             dpi,
         );
+    let stale_continuous_text_reset = super::stored_lines::continued_text_reset_is_stale(
+        page.profile,
+        page.col_count,
+        page.current_items,
+        paragraphs,
+        para_idx,
+        page.current_height,
+        available,
+        dpi,
+    );
     let stored_vpos_rewind_break = !stale_closed_float_reset
+        && !stale_continuous_text_reset
         && (saved_object_frame_reset
             || (stored_vpos_rewind_base
                 && (page_occupied_height >= available * STORED_VPOS_REWIND_MIN_FILL
@@ -297,6 +354,7 @@ pub(super) fn inspect(
     // 그대로 시작 하한을 쓴다 — 한/글은 들어가는 vpos 0 문단을 같은 쪽에 두기도 한다
     // (`pr8036_stored_tall_line/zero.hwpx`).
     let stored_vpos_rewind_overflow_break = stored_rewind_owner
+        && !stale_continuous_text_reset
         && stored_vpos_rewinds_after(preceding_line, para)
         && page.current_height + page_end_fit_height > available;
     // [compat 2024] 앵커 줄 회수분이 있거나 앞선 경계를 이미 덮은 상태에서
