@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use crate::ConversionError::InvalidImage;
 use image::{ColorType, DynamicImage, ImageFormat, Luma, Rgb, Rgba};
@@ -11,6 +13,84 @@ use crate::util::context::Context;
 use crate::util::helper::{ContentExt, NameExt, TransformExt};
 use crate::util::resources::ResourceContainer;
 use crate::Result;
+
+type RasterKey = (ImageFormat, Arc<Vec<u8>>);
+
+#[derive(Default)]
+struct RasterCacheEntries {
+    bytes: usize,
+    images: HashMap<RasterKey, Arc<RasterImage>>,
+}
+
+/// An export-scoped cache of validated image metadata and compressed PDF samples.
+pub struct RasterImageCache {
+    max_bytes: usize,
+    entries: Mutex<RasterCacheEntries>,
+}
+
+impl RasterImageCache {
+    /// Limits the retained source and compressed samples by allocated byte capacity.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            entries: Mutex::new(RasterCacheEntries::default()),
+        }
+    }
+
+    fn prepare(&self, bytes: &Arc<Vec<u8>>, format: ImageFormat) -> Result<Arc<RasterImage>> {
+        // The key compares the source bytes, so a hash collision cannot substitute an image.
+        let key = (format, Arc::clone(bytes));
+        if let Ok(entries) = self.entries.lock() {
+            if let Some(image) = entries.images.get(&key) {
+                return Ok(Arc::clone(image));
+            }
+        }
+
+        let image = Arc::new(RasterImage::prepare(bytes, format)?);
+        let size = bytes
+            .capacity()
+            .saturating_add(image.samples.capacity())
+            .saturating_add(image.mask.as_ref().map_or(0, Vec::capacity));
+        if let Ok(mut entries) = self.entries.lock() {
+            // Parallel pages may have filled the same key while we decoded it.
+            if let Some(cached) = entries.images.get(&key) {
+                return Ok(Arc::clone(cached));
+            }
+            if entries.images.len() < 256 && size <= self.max_bytes.saturating_sub(entries.bytes) {
+                entries.bytes += size;
+                entries.images.insert(key, Arc::clone(&image));
+            }
+        }
+        Ok(image)
+    }
+}
+
+struct RasterImage {
+    width: u32,
+    height: u32,
+    color: ColorType,
+    samples: Vec<u8>,
+    mask: Option<Vec<u8>>,
+}
+
+impl RasterImage {
+    fn prepare(bytes: &[u8], format: ImageFormat) -> Result<Self> {
+        // Decode each distinct JPEG once, including its existing integrity checks.
+        let image = image::load_from_memory_with_format(bytes, format).map_err(|_| InvalidImage)?;
+        let (samples, mask) = if format == ImageFormat::Jpeg {
+            (Vec::new(), None)
+        } else {
+            encode_transparent_image(&image)
+        };
+        Ok(Self {
+            width: image.width(),
+            height: image.height(),
+            color: image.color(),
+            samples,
+            mask,
+        })
+    }
+}
 
 /// Render an image into a content stream.
 pub fn render(
@@ -26,32 +106,15 @@ pub fn render(
         return Ok(());
     }
 
-    let load_with_format = |content, format| {
-        image::load_from_memory_with_format(content, format).map_err(|_| InvalidImage)
-    };
-
-    // Will return the name of the image (in the Resources dictionary) and the dimensions of the
-    // actual image (i.e. the actual image size, not the size in the PDF, which will always be 1x1
-    // because that's how ImageXObjects are scaled by default.
     let (image_name, image_size) = match kind {
         ImageKind::JPEG(content) => {
-            // JPEGs don't support alphas, so no extra processing is required.
-            let image = load_with_format(content, ImageFormat::Jpeg)?;
-            create_raster_image(chunk, ctx, content, Filter::DctDecode, &image, None, rc)
+            render_raster_image(content, ImageFormat::Jpeg, chunk, ctx, rc)?
         }
-        ImageKind::PNG(content) => {
-            let image = load_with_format(content, ImageFormat::Png)?;
-            create_transparent_image(chunk, ctx, &image, rc)
-        }
-        ImageKind::GIF(content) => {
-            let image = load_with_format(content, ImageFormat::Gif)?;
-            create_transparent_image(chunk, ctx, &image, rc)
-        }
+        ImageKind::PNG(content) => render_raster_image(content, ImageFormat::Png, chunk, ctx, rc)?,
+        ImageKind::GIF(content) => render_raster_image(content, ImageFormat::Gif, chunk, ctx, rc)?,
         ImageKind::WEBP(content) => {
-            let image = load_with_format(content, ImageFormat::WebP)?;
-            create_transparent_image(chunk, ctx, &image, rc)
+            render_raster_image(content, ImageFormat::WebP, chunk, ctx, rc)?
         }
-        // SVGs just get rendered recursively.
         ImageKind::SVG(tree) => create_svg_image(tree, chunk, ctx, rc)?,
     };
 
@@ -81,12 +144,27 @@ pub fn render(
     Ok(())
 }
 
-fn create_transparent_image(
+fn render_raster_image(
+    bytes: &Arc<Vec<u8>>,
+    format: ImageFormat,
     chunk: &mut Chunk,
     ctx: &mut Context,
-    image: &DynamicImage,
     rc: &mut ResourceContainer,
-) -> (Rc<String>, Size) {
+) -> Result<(Rc<String>, Size)> {
+    let image = match &ctx.raster_image_cache {
+        Some(cache) => cache.prepare(bytes, format)?,
+        None => Arc::new(RasterImage::prepare(bytes, format)?),
+    };
+    // Each page still writes its own image objects and allocates refs in the original order.
+    let (samples, filter) = if format == ImageFormat::Jpeg {
+        (bytes.as_slice(), Filter::DctDecode)
+    } else {
+        (image.samples.as_slice(), Filter::FlateDecode)
+    };
+    Ok(create_raster_image(chunk, ctx, samples, filter, &image, rc))
+}
+
+fn encode_transparent_image(image: &DynamicImage) -> (Vec<u8>, Option<Vec<u8>>) {
     let color = image.color();
     let bits = color.bits_per_pixel();
     let channels = color.channel_count() as u16;
@@ -140,15 +218,7 @@ fn create_transparent_image(
     let compressed_image = compress_to_vec_zlib(&encoded_image, compression_level);
     let compressed_mask = encoded_mask.map(|m| compress_to_vec_zlib(&m, compression_level));
 
-    create_raster_image(
-        chunk,
-        ctx,
-        &compressed_image,
-        Filter::FlateDecode,
-        image,
-        compressed_mask.as_deref(),
-        rc,
-    )
+    (compressed_image, compressed_mask)
 }
 
 fn create_raster_image(
@@ -156,31 +226,30 @@ fn create_raster_image(
     ctx: &mut Context,
     samples: &[u8],
     filter: Filter,
-    dynamic_image: &DynamicImage,
-    alpha_mask: Option<&[u8]>,
+    image: &RasterImage,
     rc: &mut ResourceContainer,
 ) -> (Rc<String>, Size) {
-    let color = dynamic_image.color();
-    let alpha_mask = alpha_mask.map(|mask_bytes| {
+    let color = image.color;
+
+    let alpha_mask = image.mask.as_deref().map(|mask_bytes| {
         let soft_mask_id = ctx.alloc_ref();
         let mut s_mask = chunk.image_xobject(soft_mask_id, mask_bytes);
         s_mask.filter(filter);
-        s_mask.width(dynamic_image.width() as i32);
-        s_mask.height(dynamic_image.height() as i32);
+        s_mask.width(image.width as i32);
+        s_mask.height(image.height as i32);
         s_mask.color_space().device_gray();
         s_mask.bits_per_component(calculate_bits_per_component(color));
         soft_mask_id
     });
 
-    let image_size =
-        Size::from_wh(dynamic_image.width() as f32, dynamic_image.height() as f32).unwrap();
+    let image_size = Size::from_wh(image.width as f32, image.height as f32).unwrap();
     let image_ref = ctx.alloc_ref();
     let image_name = rc.add_x_object(image_ref);
 
     let mut image_x_object = chunk.image_xobject(image_ref, samples);
     image_x_object.filter(filter);
-    image_x_object.width(dynamic_image.width() as i32);
-    image_x_object.height(dynamic_image.height() as i32);
+    image_x_object.width(image.width as i32);
+    image_x_object.height(image.height as i32);
 
     let color_space = image_x_object.color_space();
     if color.has_color() {
