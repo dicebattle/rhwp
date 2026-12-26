@@ -2867,7 +2867,7 @@ impl<'a> SvgPdfPages<'a> {
             pages: Vec::with_capacity(page_count),
             reports: Vec::with_capacity(page_count),
             image_cache: (page_count > 1)
-                .then(|| std::sync::Arc::new(svg2pdf::RasterImageCache::new(32 * 1024 * 1024))),
+                .then(|| std::sync::Arc::new(svg2pdf::RasterImageCache::new(2 * 1024 * 1024))),
             start_on_text: false,
             pool: None,
             pending: Vec::new(),
@@ -3702,7 +3702,7 @@ mod tests {
             "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='20'><image width='20' height='20' xlink:href='data:image/png;base64,{encoded}'/></svg>"
         );
         let options = PdfExportOptions::default();
-        let svgs = vec![svg.clone(), svg];
+        let svgs = vec![svg; 3];
         let reference =
             svgs_to_pdf_with_report_and_to_chunk(&svgs, &options, svg2pdf_to_chunk).unwrap();
         let mut cached = SvgPdfPages::new(svgs.len(), &options, None);
@@ -3710,7 +3710,7 @@ mod tests {
         for page in &svgs {
             cached.queue_document_page(page.clone(), false).unwrap();
         }
-        let actual = cached.finish(&[vec![], vec![]], &[], &[]).unwrap();
+        let actual = cached.finish(&[vec![], vec![], vec![]], &[], &[]).unwrap();
         assert_eq!(actual.pages, reference.pages);
         assert!(actual.bytes == reference.bytes);
         assert!(actual

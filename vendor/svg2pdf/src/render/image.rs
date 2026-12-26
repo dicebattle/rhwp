@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +20,7 @@ type RasterKey = (ImageFormat, Arc<Vec<u8>>);
 #[derive(Default)]
 struct RasterCacheEntries {
     bytes: usize,
+    seen: HashSet<u64>,
     images: HashMap<RasterKey, Arc<RasterImage>>,
 }
 
@@ -38,15 +40,34 @@ impl RasterImageCache {
     }
 
     fn prepare(&self, bytes: &Arc<Vec<u8>>, format: ImageFormat) -> Result<Arc<RasterImage>> {
-        // The key compares the source bytes, so a hash collision cannot substitute an image.
-        let key = (format, Arc::clone(bytes));
-        if let Ok(entries) = self.entries.lock() {
-            if let Some(image) = entries.images.get(&key) {
-                return Ok(Arc::clone(image));
-            }
+        if bytes.capacity() > self.max_bytes {
+            return RasterImage::prepare(bytes, format).map(Arc::new);
         }
+        // Use a fingerprint only for admission. Cache hits always compare the
+        // format and the complete source bytes, even on a fingerprint collision.
+        let key = (format, Arc::clone(bytes));
+        let mut hash = DefaultHasher::new();
+        key.hash(&mut hash);
+        let fingerprint = Hasher::finish(&hash);
+        let repeated = if let Ok(mut entries) = self.entries.lock() {
+            if !entries.seen.contains(&fingerprint) {
+                if entries.seen.len() < 4096 {
+                    entries.seen.insert(fingerprint);
+                }
+                false
+            } else if let Some(image) = entries.images.get(&key) {
+                return Ok(Arc::clone(image));
+            } else {
+                true
+            }
+        } else {
+            false
+        };
 
         let image = Arc::new(RasterImage::prepare(bytes, format)?);
+        if !repeated {
+            return Ok(image);
+        }
         let size = bytes
             .capacity()
             .saturating_add(image.samples.capacity())
@@ -279,4 +300,36 @@ fn create_svg_image(
     let image_ref = tree_to_xobject(tree, chunk, ctx)?;
     let image_name = rc.add_x_object(image_ref);
     Ok((image_name, tree.size()))
+}
+
+#[cfg(test)]
+mod raster_cache_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn cache_admits_repeated_content_and_accounts_for_the_mask() {
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(4, 4)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        let png = Arc::new(buf.into_inner());
+        let cache = RasterImageCache::new(4096);
+        cache.prepare(&png, ImageFormat::Png).unwrap();
+        assert_eq!(cache.entries.lock().unwrap().bytes, 0);
+        let saved = cache.prepare(&png, ImageFormat::Png).unwrap();
+        let same = cache
+            .prepare(&Arc::new(png.as_ref().clone()), ImageFormat::Png)
+            .unwrap();
+        assert!(Arc::ptr_eq(&saved, &same));
+        let bytes =
+            png.capacity() + saved.samples.capacity() + saved.mask.as_ref().unwrap().capacity();
+        assert_eq!(cache.entries.lock().unwrap().bytes, bytes);
+        let small = RasterImageCache::new(bytes - 1);
+        for _ in 0..3 {
+            small.prepare(&png, ImageFormat::Png).unwrap();
+        }
+        assert_eq!(small.entries.lock().unwrap().bytes, 0);
+        assert!(cache.prepare(&png, ImageFormat::Jpeg).is_err());
+    }
 }
